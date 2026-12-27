@@ -1,0 +1,93 @@
+# One scenario: Gazebo headless (software rendering), the Summit XL with its controllers and bridges,
+# and EasyNav. From the playground's world.launch.yaml, summit.launch.yaml and
+# easynav_gazebo_sim.launch.yaml, without GUI or RViz.
+
+launch:
+- arg: {name: world, description: Absolute path of the generated world}
+- arg: {name: params_file, default: '', description: EasyNav parameters for this run}
+- arg: {name: x, default: '0.0'}
+- arg: {name: y, default: '0.0'}
+- arg: {name: yaw, default: '0.0'}
+- arg: {name: lidar_noise, default: '0.0', description: Standard deviation of the lidar range noise in metres}
+- arg: {name: easynav, default: 'true', description: Set to false to start only the simulation and the robot}
+- arg: {name: film, default: 'false', description: Set to true to add the camera that follows the robot}
+
+- set_env:
+    name: GZ_SIM_RESOURCE_PATH
+    value: $(find-pkg-share easynav_playground_summit_worlds)/models:$(env GZ_SIM_RESOURCE_PATH '')
+- set_env:
+    name: GZ_SIM_SYSTEM_PLUGIN_PATH
+    value: $(env GZ_SIM_SYSTEM_PLUGIN_PATH ''):$(env LD_LIBRARY_PATH '')
+
+- executable:
+    name: gz_server
+    cmd: gz sim -r -s --headless-rendering $(var world)
+    output: screen
+    on_exit: shutdown
+
+- node:
+    pkg: robot_state_publisher
+    exec: robot_state_publisher
+    output: screen
+    param:
+    - name: robot_description
+      type: str
+      value: $(command 'xacro $(dirname)/summit_e2e.urdf.xacro lidar_noise:=$(var lidar_noise) film:=$(var film)')
+    - {name: publish_frequency, value: 100.0}
+    - {name: use_sim_time, value: true}
+
+# The model name matters: the bridge reads /model/summit_xl/odometry
+- node:
+    pkg: ros_gz_sim
+    exec: create
+    output: screen
+    args: -name summit_xl -topic robot_description -x $(var x) -y $(var y) -z 0.5 -Y $(var yaw)
+
+- node:
+    pkg: ros_gz_bridge
+    exec: parameter_bridge
+    name: bridge_ros_gz
+    output: screen
+    param:
+    - {name: config_file, value: $(dirname)/bridge.yaml}
+    - {name: use_sim_time, value: true}
+
+- node:
+    pkg: ros_gz_image
+    exec: image_bridge
+    output: screen
+    args: /front_camera/image
+    param:
+    - {name: use_sim_time, value: true}
+
+# The spawner waits for gz_ros2_control's controller_manager
+- node:
+    pkg: controller_manager
+    exec: spawner
+    output: screen
+    args: >-
+      --param-file $(find-pkg-share easynav_playground_summit_description)/config/summit_controllers.yaml
+      joint_state_broadcaster robotnik_base_control
+
+# EasyNav publishes Twist on /cmd_vel; the diff drive controller takes TwistStamped
+- node:
+    pkg: twist_stamper
+    exec: twist_stamper
+    output: screen
+    param:
+    - {name: use_sim_time, value: true}
+    remap:
+    - {from: cmd_vel_in, to: /cmd_vel}
+    - {from: cmd_vel_out, to: /robotnik_base_control/cmd_vel}
+
+- timer:
+    period: 5.0
+    children:
+    - node:
+        if: $(var easynav)
+        pkg: easynav_system
+        exec: system_main
+        output: screen
+        on_exit: shutdown
+        param:
+        - from: $(var params_file)

@@ -1,0 +1,389 @@
+"""Host-side checks: no ROS, no Gazebo. Run: python3 -m unittest discover -s e2e -p 'test_*.py'"""
+import fcntl
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent))
+from run_scenario import EXIT, FILM, other_model, record, run_params, verdict  # noqa: E402
+from worldgen import PROPS, WorldgenError, film, generate, load_map  # noqa: E402
+
+RES, N = 0.05, 400  # a 20 m x 20 m map whose origin is (-10, -10)
+W = M = M_GREY = None
+
+
+def write_map(path, grey=False):
+    """All free, an occupied border, and a wall along x = 3 from the bottom up to y = 5."""
+    rows = []
+    for r in range(N):  # r = 0 is the lowest y
+        y = -10 + (r + 0.5) * RES
+        row = bytearray()
+        for c in range(N):
+            x = -10 + (c + 0.5) * RES
+            v = 254
+            if r < 2 or c < 2 or r >= N - 2 or c >= N - 2:
+                v = 0
+            elif 2.9 <= x <= 3.1 and y <= 5:
+                v = 0
+            elif grey and 6 <= x <= 8 and 6 <= y <= 8:
+                v = 205
+            row.append(v)
+        rows.append(bytes(row))
+    pgm = path.with_suffix(".pgm")
+    pgm.write_bytes(b"P5\n%d %d\n255\n" % (N, N) + b"".join(reversed(rows)))  # a PGM starts at the top row
+    path.write_text(
+        f"image: {pgm.name}\nmode: trinary\nresolution: {RES}\norigin: [-10, -10, 0]\n"
+        "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
+    )
+    return path
+
+
+def setUpModule():
+    global W, M, M_GREY
+    tmp = Path(tempfile.mkdtemp())
+    M = write_map(tmp / "map.yaml")
+    M_GREY = write_map(tmp / "grey.yaml", grey=True)
+    W = tmp / "base.world"
+    W.write_text('<sdf version="1.9"><world name="warehouse"><physics name="5ms" type="ignored"/></world></sdf>')
+
+
+def xy(p):
+    return (p["x"], p["y"])
+
+
+class Worldgen(unittest.TestCase):
+    def test_same_seed_same_world(self):
+        self.assertEqual(generate(7, W, M), generate(7, W, M))
+        self.assertNotEqual(generate(7, W, M)[1], generate(8, W, M)[1])
+
+    def test_scenario_is_valid(self):
+        for seed in range(20):
+            sdf, sc = generate(seed, W, M)
+            self.assertGreaterEqual(math.dist(xy(sc["start"]), xy(sc["goal"])), 6.0)
+            self.assertEqual(sc["time_limit_s"], 60 + 8 * sc["path_length_m"])
+            self.assertGreaterEqual(sc["path_length_m"], 6.0)
+            for p in sc["props"]:
+                self.assertGreaterEqual(math.dist(xy(p), xy(sc["start"])), 1.5)
+                self.assertGreaterEqual(math.dist(xy(p), xy(sc["goal"])), 1.5)
+                self.assertIn(p["model"], PROPS)
+            root = ET.fromstring(sdf)
+            self.assertEqual(len(root.findall("world/include")), len(sc["props"]))
+            self.assertEqual(root.findtext("world/physics/dart/collision_detector"), "bullet")
+            plugins = [p.get("filename") for p in root.iter("plugin")]
+            self.assertIn("gz-sim-cpu-lidar-system", plugins)
+            self.assertIn("gz-sim-contact-system", plugins)
+
+    def test_overrides_win(self):
+        ov = {"start": {"x": -5, "y": -5, "yaw": 0}, "goal": {"x": 6, "y": 6, "yaw": 0},
+              "props": [{"name": "prop_0", "model": "Toolbox", "x": 0, "y": 8, "yaw": 0}], "lidar_noise": 0.0}
+        sc = generate(1, W, M, ov)[1]
+        self.assertEqual((sc["start"], sc["goal"], sc["props"], sc["lidar_noise"], sc["route_props"]),
+                         (ov["start"], ov["goal"], ov["props"], 0.0, 0))
+
+    def test_route_prop_sits_on_the_route(self):
+        # the only way from left to right is over the top of the wall, so 30-70 % of the path is well above y = -1
+        sc = generate(3, W, M, {"route_props": 1, "n_props": 0,
+                                "start": {"x": -5, "y": -5, "yaw": 0}, "goal": {"x": 6, "y": -5, "yaw": 0}})[1]
+        self.assertEqual(len(sc["props"]), 1)
+        self.assertGreater(sc["props"][0]["y"], -1.0)
+        self.assertGreater(sc["path_length_m"], 20.0)
+
+    def test_impossible_world_raises(self):
+        with self.assertRaises(WorldgenError):  # goal inside the wall
+            generate(1, W, M, {"goal": {"x": 3.0, "y": 0.0, "yaw": 0}})
+        with self.assertRaises(WorldgenError):  # the gap over the wall is closed by props
+            generate(1, W, M, {"start": {"x": -5, "y": 8, "yaw": 0}, "goal": {"x": 6, "y": 8, "yaw": 0},
+                               "props": [{"name": f"prop_{i}", "model": "Construction Barrel",
+                                          "x": 3.0, "y": 5.5 + i, "yaw": 0} for i in range(5)]})
+
+    def test_unknown_cells_are_blocked(self):
+        g = load_map(M_GREY)  # the square x, y in 6..8 is 205 (unknown) in this one
+        col, row = round((7 - g.origin[0]) / g.resolution), round((7 - g.origin[1]) / g.resolution)
+        self.assertFalse(g.free[row][col])
+        self.assertTrue(load_map(M).free[row][col])
+
+    def test_local_models_are_opt_in_and_use_model_uris(self):
+        local = sorted(m for m in PROPS if "uri" in PROPS[m])
+        self.assertTrue(local)
+        for seed in range(10):  # never picked unless asked for
+            self.assertFalse({p["model"] for p in generate(seed, W, M)[1]["props"]} & set(local))
+        sdf, _ = generate(3, W, M, {"prop_models": local, "n_props": 3, "route_props": 0})
+        uris = [i.findtext("uri") for i in ET.fromstring(sdf).iter("include")]
+        self.assertEqual(len(uris), 3)
+        self.assertTrue(all(u.startswith("model://") for u in uris), uris)
+
+    def test_block_collisions_become_the_visual_mesh(self):
+        # The big rack's collision is a solid block; the map shows open floor under it
+        base = W.with_name("rack.world")
+        base.write_text('<sdf version="1.9"><world name="warehouse">'
+                        '<model name="rack_1"><include><uri>model://aws_robomaker_warehouse_ShelfF_01</uri></include>'
+                        '<pose>-5.8 -0.96 0 0 0 0</pose></model>'
+                        '<model name="can_1"><include><uri>model://aws_robomaker_warehouse_TrashCanC_01</uri></include>'
+                        '</model></world></sdf>')
+        world = ET.fromstring(generate(1, base, M, {"n_props": 0, "route_props": 0})[0]).find("world")
+        rack, can = (world.find(f"model[@name='{n}']") for n in ("rack_1", "can_1"))
+        self.assertIsNone(rack.find("include"))
+        self.assertEqual(rack.findtext("pose"), "-5.8 -0.96 0 0 0 0")
+        self.assertEqual(rack.findtext("static"), "true")
+        visual = "model://aws_robomaker_warehouse_ShelfF_01/meshes/aws_robomaker_warehouse_ShelfF_01_visual.DAE"
+        self.assertEqual(rack.findtext("link/collision/geometry/mesh/uri"), visual)
+        self.assertEqual(rack.findtext("link/visual/geometry/mesh/uri"), visual)
+        self.assertIsNotNone(can.find("include"))  # the others stay as they are
+
+    def test_unknown_override_key_raises(self):
+        with self.assertRaises(WorldgenError):  # a typing mistake must not quietly run some other world
+            generate(1, W, M, {"n_prop": 0})
+
+    def test_scenario_of_a_run_replays_it(self):
+        sdf, sc = generate(5, W, M)
+        self.assertEqual(generate(99, W, M, sc), (sdf, {**sc, "seed": 99, "route_props": 0}))
+
+    def test_too_many_props_raise_instead_of_looping(self):
+        with self.assertRaises(WorldgenError):
+            generate(1, W, M, {"n_props": 60})
+
+    def test_unknown_prop_model_raises(self):
+        with self.assertRaises(WorldgenError):
+            generate(1, W, M, {"prop_models": ["No Such Model"]})
+
+    def test_film_adds_a_camera_and_two_marks_and_changes_nothing_else(self):
+        sdf, sc = generate(7, W, M)
+        before, after = (ET.fromstring(s).find("world") for s in (sdf, film(sdf, sc)))
+        added = {m.get("name"): m for m in after.findall("model")}
+        self.assertEqual(set(added) - {m.get("name") for m in before.findall("model")},
+                         {"film_overview", "film_start", "film_goal"})
+        self.assertEqual(len(after), len(before) + 3)
+        for name in ("start", "goal"):
+            self.assertEqual([float(v) for v in added[f"film_{name}"].findtext("pose").split()[:2]], list(xy(sc[name])))
+        for m in ("film_overview", "film_start", "film_goal"):
+            self.assertEqual(added[m].findtext("static"), "true")
+            self.assertIsNone(added[m].find(".//collision"))  # nothing the robot or its lidar can meet
+        for m in ("film_start", "film_goal"):  # a disc on the floor, and a ball above the racks for a mark in a rack bay
+            self.assertEqual([v.get("name") for v in added[m].iter("visual")], ["disc", "ball"])
+        self.assertEqual(added["film_overview"].find(".//sensor").get("type"), "camera")
+
+
+SC = {"goal_tolerance_m": 0.5, "time_limit_s": 100.0}
+BASE = dict(sc=SC, ready=True, sim_t=50.0, t_goal=10.0, dist=3.0, contact=None, stack_alive=True, wall_left=100.0)
+
+
+class Judge(unittest.TestCase):
+    def test_verdict(self):
+        def v(**kw):
+            return verdict(**{**BASE, **kw})
+        self.assertIsNone(v())
+        self.assertEqual(v(dist=0.4), ("passed", ""))
+        self.assertEqual(v(contact="prop_2"), ("failed", "collision"))
+        self.assertEqual(v(contact="prop_2", dist=0.4), ("failed", "collision"))
+        self.assertEqual(v(sim_t=110.1), ("failed", "timeout"))
+        self.assertIsNone(v(sim_t=110.0))
+        self.assertEqual(v(stack_alive=False, dist=0.4), ("error", "stack_died"))
+        self.assertEqual(v(wall_left=0.0), ("error", "wall_timeout"))
+        self.assertEqual(v(ready=False, t_goal=None, dist=None, sim_t=120.1), ("error", "not_ready"))
+        self.assertIsNone(v(ready=False, t_goal=None, dist=None, sim_t=60.0))
+        self.assertEqual(EXIT, {"passed": 0, "failed": 1, "error": 2})
+
+    def test_other_model(self):
+        robot = "summit_xl::base_footprint::chassis_collision"
+        wheel = "summit_xl::front_left_wheel_link::c"
+        self.assertEqual(other_model(robot, "prop_2::link::collision"), "prop_2")
+        self.assertEqual(other_model("prop_2::link::collision", robot), "prop_2")
+        self.assertIsNone(other_model(wheel, "aws_robomaker_warehouse_GroundB_01_001::link::collision"))
+        self.assertEqual(other_model(wheel, "aws_robomaker_warehouse_ShelfE_01_002::link::collision"),
+                         "aws_robomaker_warehouse_ShelfE_01_002")
+        self.assertIsNone(other_model(robot, wheel))
+
+    def test_run_params(self):
+        base = {"localizer_node": {"ros__parameters": {"amcl": {"initial_pose": {
+            "x": 0.0, "y": 0.0, "yaw": 0.0, "std_dev_xy": 0.05}}}}}
+        out = run_params(base, {"x": 1.5, "y": -2.0, "yaw": 0.7})
+        self.assertEqual(out["localizer_node"]["ros__parameters"]["amcl"]["initial_pose"],
+                         {"x": 1.5, "y": -2.0, "yaw": 0.7, "std_dev_xy": 0.05})
+        self.assertEqual(base["localizer_node"]["ros__parameters"]["amcl"]["initial_pose"]["x"], 0.0)
+
+
+class Film(unittest.TestCase):
+    def test_each_camera_has_the_service_the_test_calls(self):
+        """Three files name the two recording services: the robot, the world and the test."""
+        sdf, sc = generate(7, W, M)
+        cameras = {"chase": (Path(__file__).parent / "summit_e2e.urdf.xacro").read_text(), "overview": film(sdf, sc)}
+        ET.fromstring(cameras["chase"])  # xacro reads it as XML: a "--" inside a comment stops the launch
+        calls = []
+
+        def gz(cmd, **kw):  # Gazebo is not on the host
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "data: true\n", "")
+
+        with mock.patch("subprocess.run", gz):
+            record(True)
+            record(False)
+        self.assertEqual(len(calls), 4)
+        for cmd, cam in zip(calls, FILM * 2):
+            self.assertEqual(cmd[:3], ["gz", "service", "-s"])
+            self.assertIn(f"<service>{cmd[3].lstrip('/')}</service>", cameras[cam])
+        self.assertIn("start: true", calls[0][-1])
+        self.assertIn("stop: true", calls[-1][-1])
+
+
+class Harness(unittest.TestCase):
+    def test_a_crash_is_a_harness_error_not_a_failed_test(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run([sys.executable, str(Path(__file__).parent / "run_scenario.py"), "--out", tmp,
+                                "--overrides", tmp + "/missing.json"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, EXIT["error"], r.stderr[-300:])
+
+
+FAKE_DOCKER = r"""#!/bin/bash
+# Stands in for the docker CLI. It logs every call and keeps its "containers" as files in $FAKE/c.
+echo "$*" >> "$FAKE/log"
+arg_after() { local want=$1 prev=; shift; for a in "$@"; do [ "$prev" = "$want" ] && { echo "$a"; return; }; prev=$a; done; }
+host_of() { local t=$1; shift; for a in "$@"; do case $a in *:"$t") echo "${a%:"$t"}"; return ;; esac; done; }
+case $1 in
+  ps)
+    n=$(printf '%s\n' "$@" | sed -n 's/^name=^\(.*\)\$$/\1/p')
+    [ -e "$FAKE/c/$n" ] && echo x ;;
+  run)
+    n=$(arg_after --name "$@")
+    case $n in
+      e2e-sim)
+        echo running > "$FAKE/c/$n"
+        out=$(host_of /out "$@"); shm=$(host_of /dev/shm "$@")
+        [ "$shm" = /dev/shm ] || echo x > "$shm/fastdds_left_by_the_sim"
+        rc=$(cat "$FAKE/sim_rc" 2>/dev/null || echo 0)
+        echo '{"seed": 1, "start": {"x": 0, "y": 0}, "goal": {"x": 1, "y": 1}, "path_length_m": 1.4, "props": [], "route_props": 0}' > "$out/scenario.json"
+        status=passed; [ "$rc" = 0 ] || status=failed
+        echo "{\"status\": \"$status\", \"reason\": \"\", \"start_utc\": \"a\", \"end_utc\": \"b\"}" > "$out/result.json"
+        if [ -e "$FAKE/sim_hangs" ]; then touch "$FAKE/sim_started"; sleep 60; fi
+        rm -f "$FAKE/c/$n"; exit "$rc" ;;
+      *)  # a helper container: run its shell script on the folders that were mounted, and only on those
+        script= rest=() prev= seen=
+        for a in "$@"; do
+          if [ -n "$seen" ]; then rest+=("$a"); elif [ "$prev" = -c ]; then script=$a seen=1; fi
+          prev=$a
+        done
+        prev=
+        for a in "$@"; do
+          if [ "$prev" = -v ]; then
+            host=${a%%:*} cont=${a#*:}; cont=${cont%:ro}
+            [[ $host == "$FAKE_ROOT"/* ]] || exit 97
+            script=${script// $cont/ $host}
+          fi
+          prev=$a
+        done
+        set -f
+        for w in $script; do case $w in /*) [[ $w == "$FAKE_ROOT"/* ]] || exit 97 ;; esac; done
+        set +f
+        sh -c "$script" "${rest[@]}" ;;
+    esac ;;
+  stop) rm -f "$FAKE/c/${*: -1}" ;;
+esac
+exit 0
+"""
+
+
+class Job(unittest.TestCase):
+    """run_job.sh with a stand-in for docker: what it starts, stops and leaves, and its exit code."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.fake, self.run_dir, bin_ = self.tmp / "fake", self.tmp / "run", self.tmp / "bin"
+        for d in (self.fake / "c", self.run_dir, bin_):
+            d.mkdir(parents=True)
+        (self.fake / "log").write_text("")
+        (bin_ / "docker").write_text(FAKE_DOCKER)
+        (bin_ / "docker").chmod(0o755)
+        self.script = shutil.copy(Path(__file__).parent.parent / "run_job.sh", self.tmp)
+        keep = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+        self.env = {**keep, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE": str(self.fake), "FAKE_ROOT": str(self.tmp),
+                    "JOB_TMP": str(self.run_dir), "TMPDIR": str(self.run_dir), "SIM_IMAGE": "sim-image"}
+
+    def job(self, *args):
+        r = subprocess.run(["bash", self.script, *args], env=self.env, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr
+
+    def calls(self):
+        return (self.fake / "log").read_text()
+
+    def left(self):
+        """What a job left behind: containers, and files in its temporary folder."""
+        return sorted(f.name for f in (self.fake / "c").iterdir()), sorted(f.name for f in self.run_dir.iterdir())
+
+    def test_the_test_runs_and_nothing_is_left(self):
+        rc, out = self.job("--seed", "1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--name e2e-sim", self.calls())
+        self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+        shm = re.findall(r"-v (\S+):/dev/shm", self.calls())
+        self.assertEqual(len(shm), 1, self.calls())
+        self.assertNotEqual(shm[0], "/dev/shm")  # the job's folder, not the host's
+
+    def test_a_signal_still_stops_the_container_and_leaves_nothing(self):
+        (self.fake / "sim_hangs").touch()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig.name):
+                (self.fake / "log").write_text("")
+                (self.fake / "sim_started").unlink(missing_ok=True)
+                p = subprocess.Popen(["bash", self.script, "--seed", "1"], env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                deadline = time.monotonic() + 20
+                while not (self.fake / "sim_started").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                os.killpg(p.pid, sig)  # as Ctrl-C does: the whole group gets it
+                self.assertEqual(p.wait(timeout=60), 128 + sig)
+                self.assertIn("stop -t 10 e2e-sim", self.calls())
+                self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+
+    def test_harness_problems_exit_2_not_1(self):
+        cases = {
+            "--seed without a value": ["--seed"],
+            "scenario file missing": ["--scenario", str(self.tmp / "nope.json")],
+        }
+        for name, args in cases.items():
+            with self.subTest(name):
+                (self.fake / "log").write_text("")
+                rc, out = self.job(*args)
+                self.assertEqual(rc, 2, out)
+                self.assertNotIn("--name", self.calls())  # no container was started
+                self.assertLessEqual(set(self.left()[1]), {"e2e-job.lock"})
+        (self.fake / "sim_rc").write_text("125\n")  # docker could not run the container: that is not a verdict
+        rc, out = self.job("--seed", "1")
+        self.assertEqual(rc, 2, out)
+
+    def test_film_reaches_the_test_only_when_asked(self):
+        self.assertEqual(self.job("--seed", "1")[0], 0)
+        self.assertNotIn("--film", self.calls())
+        rc, out = self.job("--film", "--seed", "2")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--seed 2 --out /out --film", self.calls())
+        self.assertEqual(self.job("--film", "--seed")[0], 2)  # an option without its value is still refused
+
+    def test_a_second_job_is_refused_while_the_first_runs(self):
+        with open(self.run_dir / "e2e-job.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            rc, out = self.job("--seed", "1")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.calls(), "")  # it touched nothing of the first job
+
+    def test_a_leftover_container_is_refused_by_name(self):
+        (self.fake / "c/e2e-sim").write_text("exited")
+        rc, out = self.job("--seed", "1")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("e2e-sim", out)
+        self.assertNotIn("--name", self.calls())
+
+
+if __name__ == "__main__":
+    unittest.main()

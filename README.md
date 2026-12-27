@@ -1,0 +1,164 @@
+# Randomized end-to-end navigation tests for the Summit XL
+
+End-to-end navigation tests in simulation, each in a world that a seed
+generates.
+
+A Robotnik Summit XL running [EasyNav](https://github.com/EasyNavigation)
+drives to a goal through a warehouse in Gazebo Jetty (ROS 2 Lyrical). A seed
+decides the start, the goal and the clutter on the floor. The test passes when
+the robot reaches the goal in time without touching anything, and ends with a
+normal exit code. Everything runs on CPUs: the lidar is ray cast by the physics
+engine, and the one small camera is rendered in software.
+
+## Run it
+
+It needs Docker, and `python3` on the host for the summary.
+
+```bash
+docker build --target base -t summit-xl-e2e-sim:local .
+./run_job.sh --seed 7 --scenario e2e/scenarios/local_props.json   # one random world
+./run_job.sh --scenario e2e/scenarios/pinned_red.json             # a world the robot fails in
+./run_job.sh --seed 7 --scenario e2e/scenarios/clear.json         # a route with nothing on the floor
+```
+
+That image holds the released packages only, and the props are models the
+warehouse already installs. The full image adds a layer with PBR props from
+Gazebo Fuel, and then a seed needs no scenario file:
+
+```bash
+docker build -t summit-xl-e2e-sim:local .
+./run_job.sh --seed 7
+```
+
+**Not run yet:** Fuel was down while this was written. The Fuel layer has never
+been built, and the sizes of the six Fuel props in `e2e/worldgen.py` are
+estimates until they are measured from the downloaded models.
+
+`run_job.sh` prints a summary and leaves the run in `out/<time>-<name>/`:
+
+| File | What it is |
+| --- | --- |
+| `scenario.json` | The seed and everything it decided: start, goal, props, lidar noise, time limit |
+| `world.sdf` | The generated world. `gz sim world.sdf` shows the scene where the warehouse's models are installed, as in the image |
+| `result.json` | Verdict, reason, times in UTC, simulation time, speed, where the robot ended |
+| `launch.log` | Output of Gazebo, the robot and EasyNav |
+| `job.log` | Output of the job |
+
+`--scenario out/<run>/scenario.json` runs the world of an earlier run again.
+A seed gives the same world only with the same image.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Passed |
+| 1 | Failed: `timeout` or `collision` |
+| 2 | The harness had a problem and nothing was judged: `not_ready`, `stack_died`, `wall_timeout`, `worldgen`, a wrong argument, another job running, a container of an earlier job still there, a simulation container that ended in any other way |
+| 130 | Interrupted with Ctrl-C |
+
+Time limits are in simulation time, so a slow machine does not fail a test.
+The container is pinned to four CPUs (`CPUSET=0-3`), which is what a GitHub
+hosted runner has. One job runs at a time; a second one is refused. Ctrl-C
+stops the test and its container.
+
+Measured on four CPUs of a desktop machine: once the robot moves, the
+simulation runs at 0.62 to 0.65 of real time (the summary prints the average
+of the whole run, start included: 0.47 to 0.59). A passing run takes 14 to
+31 s of simulation (35 to 60 s of wall-clock time) for 6 to 13 m; a run that
+times out takes its whole limit (60 s plus 8 s per metre of route), 3 to
+6 minutes. The image without the Fuel props is 5.9 GB.
+
+## Film a run
+
+```bash
+CPUSET= ./run_job.sh --seed 1 --scenario e2e/scenarios/local_props.json --film
+```
+
+`--film` adds two cameras with Gazebo's video recorder. When the test ends,
+the run's folder holds two more files:
+
+| File | What it shows |
+| --- | --- |
+| `film_overview.mp4` | The warehouse from above, 5 frames per second. Everything above 6 m is cut off, so the lamps do not hide the floor |
+| `film_chase.mp4` | The robot from behind and above, 10 frames per second |
+
+The start has a green disc on the floor and the goal a red one as wide as the
+goal tolerance. Each has a ball of its colour high above it, because the floor
+of a rack bay cannot be seen from above. Cameras and marks have no collision,
+so the robot and its lidar meet the same world as without `--film`.
+
+The videos run in simulation time. They are still rendered in software, so a
+filmed run is slow: on eight CPUs it ran at 0.05 to 0.07 of real time (14.5 s
+of simulation in 3 min 47 s), and a filmed test gets ten times the usual
+wall-clock limit.
+
+Do not take the verdict of a filmed run for the test's. Seed 3 of the local
+props passed in 24.0 s without `--film` and stalled at its start in its one
+filmed run; seed 1 passed both ways.
+
+## Topics of a run
+
+The container is on the host's network with `ROS_DOMAIN_ID=77` (set the
+variable to change it) and discovery limited to the local host. These ROS 2
+topics tell what happened in a run:
+
+| Topic | What it shows |
+| --- | --- |
+| `/e2e/scenario` | The content of `scenario.json` |
+| `/e2e/result` | `running`, then `passed`, `failed: <reason>` or `error: <reason>` |
+| `/e2e/contact` | The model the robot touched |
+| `/front_camera/image/compressed` | What was in front of the robot |
+| `/front_laser/points` | What the lidar saw |
+| `/ground_truth` | Where the robot really was |
+| `/tf`, `/tf_static` | Where EasyNav believed it was (`map` to `base_footprint`) |
+| `/robotnik_base_control/odom`, `/cmd_vel`, `/imu/data` | Wheel odometry, velocity command, IMU |
+| `/diagnostics`, `/rosout` | EasyNav's diagnostics and logs |
+
+## How it is put together
+
+| File | What it does |
+| --- | --- |
+| `Dockerfile` | Released packages only, plus the props from Gazebo Fuel so that a run never downloads anything |
+| `run_job.sh` | The whole job: the test in its container, the clean-up, the summary |
+| `e2e/worldgen.py` | Seed and overrides in, `world.sdf` and `scenario.json` out. It rejects worlds with no path wide enough for the robot |
+| `e2e/run_scenario.py` | Starts the stack, sends the goal, judges from the true pose and the contacts |
+| `e2e/e2e.launch.yaml`, `e2e/summit_e2e.urdf.xacro`, `e2e/bridge.yaml` | Gazebo headless, the robot with its sensors, the bridges, EasyNav |
+| `e2e/easynav.params.yaml` | EasyNav's warehouse configuration without the sensors this robot does not carry |
+| `e2e/scenarios/clear.json` | No props: the route alone |
+| `e2e/scenarios/local_props.json` | Props from the warehouse's own models, for an image built without Fuel |
+| `e2e/scenarios/pinned_red.json` | A fixed world the robot fails in (see below) |
+| `e2e/test_e2e.py` | Checks of the generator, the judge and the job script; no ROS and no Docker needed: `python3 -m unittest discover -s e2e -p 'test_*.py'` |
+
+A scenario file fixes any of `start`, `goal`, `props`, `n_props`,
+`prop_models`, `route_props` and `lidar_noise`; the seed decides the rest.
+A key it does not know is an error.
+
+The robot, the warehouse and the navigation configuration come from
+`easynav_playground_summit` (Robotnik's Summit XL model, the AWS RoboMaker
+small warehouse world). The props are PBR models from Gazebo Fuel.
+
+## What the robot sees, and the run that fails
+
+The lidar is ray cast against collision shapes, not against what is drawn.
+Three things follow from that, each found by a run that failed:
+
+- The big rack on the left wall has one solid block as collision, while the
+  map shows open floor between its uprights. The generated world gives that
+  rack its visual mesh as collision, so the lidar, the map and the camera
+  agree. Without this the robot stopped in front of a wall no image showed.
+- The lidar's minimum range is 0.55 m. With the original 0.2 m its lowest
+  rings hit the top of the robot's own collision box, and EasyNav would not
+  move.
+- The lidar has 180 samples per ring instead of 360, to keep the simulation
+  above half of real time on four CPUs.
+
+EasyNav's warehouse configuration treats everything lower than 0.3 m as
+ground.
+
+`pinned_red.json` is seed 2 of the local props, fixed: the goal is in a bay
+of the rack. The way in passes a rack upright at 0.78 m, EasyNav calls 0.8 m
+too close, stops, backs off, tries again, and the run ends with
+`failed: timeout` 3.3 m from the goal. It failed four times out of four. The
+margin is 2 cm, so another version of the packages may let it through.
+
+## Licence
+
+Apache-2.0, see `LICENSE`.

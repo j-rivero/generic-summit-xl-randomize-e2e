@@ -1,0 +1,162 @@
+<?xml version="1.0"?>
+<!--
+  The Summit XL of easynav_playground_summit_description (base, wheels, IMU, ros2_control) with the
+  sensors of the e2e runs: a CPU lidar in place of the gpu_lidar, one small camera in place of the
+  depth camera, contact sensors, and no GPS. Nothing here needs a GPU.
+-->
+<robot name="summit_xl" xmlns:xacro="http://wiki.ros.org/xacro">
+  <xacro:property name="desc" value="$(find easynav_playground_summit_description)"/>
+  <xacro:include filename="${desc}/urdf/bases/summit_xl_base.urdf.xacro"/>
+  <xacro:include filename="${desc}/urdf/wheels/rubber_wheel/rubber_wheel.urdf.xacro"/>
+  <xacro:include filename="${desc}/urdf/sensors/utils/inertia.urdf.xacro"/>
+  <xacro:include filename="${desc}/urdf/sensors/imu.urdf.xacro"/>
+
+  <xacro:property name="PI" value="3.1415926535897931"/>
+  <xacro:property name="wheel_offset_x" value="0.229"/>
+  <xacro:property name="wheel_offset_y" value="0.235"/>
+  <xacro:property name="wheel_offset_z" value="0.0"/>
+  <xacro:property name="hq" value="true"/>
+  <xacro:arg name="robot_id" default="summit_xl"/>
+  <xacro:arg name="prefix" default=""/>
+  <xacro:arg name="robot_ns" default=""/>
+  <xacro:arg name="use_sim_time" default="true"/>
+  <xacro:arg name="lidar_noise" default="0.0"/>
+  <xacro:arg name="film" default="false"/>
+
+  <xacro:summit_xl_base prefix="$(arg prefix)" publish_bf="true" hq="${hq}"/>
+
+  <xacro:rubber_wheel prefix="front_right_" parent="$(arg prefix)base_link" reflect="true" hq="${hq}">
+    <origin xyz="${wheel_offset_x} -${wheel_offset_y} ${wheel_offset_z}" rpy="0 0 ${PI}"/>
+  </xacro:rubber_wheel>
+  <xacro:rubber_wheel prefix="front_left_" parent="$(arg prefix)base_link" reflect="true" hq="${hq}">
+    <origin xyz="${wheel_offset_x} ${wheel_offset_y} ${wheel_offset_z}" rpy="0 0 0"/>
+  </xacro:rubber_wheel>
+  <xacro:rubber_wheel prefix="rear_left_" parent="$(arg prefix)base_link" reflect="true" hq="${hq}">
+    <origin xyz="-${wheel_offset_x} ${wheel_offset_y} ${wheel_offset_z}" rpy="0 0 0"/>
+  </xacro:rubber_wheel>
+  <xacro:rubber_wheel prefix="rear_right_" parent="$(arg prefix)base_link" reflect="true" hq="${hq}">
+    <origin xyz="-${wheel_offset_x} -${wheel_offset_y} ${wheel_offset_z}" rpy="0 0 ${PI}"/>
+  </xacro:rubber_wheel>
+
+  <xacro:sensor_imu ns="$(arg robot_ns)" prefix="$(arg prefix)imu" parent="$(arg prefix)base_link">
+    <origin xyz="0.0 0.0 0.0" rpy="0 0 0"/>
+  </xacro:sensor_imu>
+
+  <!-- Lidar: the playground's Robosense Helios 16P mount, frames and beams; physics ray casts, 180 x 16 at 10 Hz
+       (with 360 the simulation ran at 0.5 of real time on four CPUs; with 180, 0.65) -->
+  <joint name="front_laser_base_joint" type="fixed">
+    <origin xyz="-0.11808 0.0 0.38509" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="front_laser_base_link"/>
+  </joint>
+  <link name="front_laser_base_link">
+    <collision>
+      <origin xyz="0 0 0.0414" rpy="0 0 0"/>
+      <geometry><box size="0.1 0.1 0.1192"/></geometry>
+    </collision>
+    <visual>
+      <geometry><mesh filename="file://${desc}/meshes/sensors/3d_lidar/robotsense/helios_16p.stl"/></geometry>
+      <material name="blackgray_color"><color rgba="0.25 0.25 0.25 1"/></material>
+    </visual>
+    <inertial>
+      <mass value="0.840"/>
+      <origin xyz="0 0 0.04135"/>
+      <xacro:solid_cuboid_inertia m="0.840" w="0.109" h="0.109" d="0.0827"/>
+    </inertial>
+  </link>
+  <joint name="front_laser_joint" type="fixed">
+    <parent link="front_laser_base_link"/>
+    <child link="front_laser_link"/>
+    <origin xyz="0.0 0 0.0635" rpy="0 0 0"/>
+  </joint>
+  <link name="front_laser_link"/>
+  <gazebo reference="front_laser_link">
+    <sensor name="front_laser" type="lidar">
+      <pose relative_to="front_laser_link">0 0 0 0 0 0</pose>
+      <topic>front_laser</topic>
+      <update_rate>10</update_rate>
+      <frame_id>front_laser_link</frame_id>
+      <lidar>
+        <scan>
+          <horizontal><samples>180</samples><resolution>1</resolution><min_angle>-3.141592</min_angle><max_angle>3.141592</max_angle></horizontal>
+          <vertical><samples>16</samples><resolution>1</resolution><min_angle>-0.261799</min_angle><max_angle>0.261799</max_angle></vertical>
+        </scan>
+        <!-- min: the lowest rings hit the top of the chassis collision box 0.31 to 0.52 m away, and EasyNav takes that for an obstacle -->
+        <range><min>0.55</min><max>90.0</max><resolution>0.01</resolution></range>
+        <noise><type>gaussian</type><mean>0</mean><stddev>$(arg lidar_noise)</stddev></noise>
+      </lidar>
+    </sensor>
+  </gazebo>
+
+  <!-- Camera: where the playground's depth camera sits; small and slow so software rendering keeps up -->
+  <joint name="front_camera_joint" type="fixed">
+    <origin xyz="0.324 0.012 0.172" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="front_camera_link"/>
+  </joint>
+  <link name="front_camera_link"/>
+  <gazebo reference="front_camera_link">
+    <sensor name="front_camera" type="camera">
+      <pose relative_to="front_camera_link">0 0 0 0 0 0</pose>
+      <topic>front_camera/image</topic>
+      <update_rate>2</update_rate>
+      <frame_id>front_camera_link</frame_id>
+      <camera>
+        <horizontal_fov>1.6</horizontal_fov>
+        <image><width>320</width><height>240</height><format>R8G8B8</format></image>
+        <clip><near>0.05</near><far>30</far></clip>
+      </camera>
+    </sensor>
+  </gazebo>
+
+  <!-- Only with film:=true (the film option of run_job.sh): a camera behind and above the robot, and its video recorder -->
+  <xacro:if value="$(arg film)">
+    <joint name="film_chase_joint" type="fixed">
+      <origin xyz="-2.2 0 1.7" rpy="0 0.5 0"/>
+      <parent link="base_link"/>
+      <child link="film_chase_link"/>
+    </joint>
+    <link name="film_chase_link"/>
+    <gazebo reference="film_chase_link">
+      <sensor name="film_chase" type="camera">
+        <pose relative_to="film_chase_link">0 0 0 0 0 0</pose>
+        <topic>film/chase/image</topic>
+        <update_rate>10</update_rate>
+        <camera>
+          <horizontal_fov>1.2</horizontal_fov>
+          <image><width>1280</width><height>720</height><format>R8G8B8</format></image>
+          <clip><near>0.1</near><far>60</far></clip>
+        </camera>
+        <plugin filename="gz-sim-camera-video-recorder-system" name="gz::sim::systems::CameraVideoRecorder">
+          <service>film/chase/record_video</service>
+          <use_sim_time>true</use_sim_time>
+          <fps>10</fps>
+          <bitrate>2000000</bitrate>
+        </plugin>
+      </sensor>
+    </gazebo>
+  </xacro:if>
+
+  <!--
+    Contacts of the chassis, the lidar and each wheel, all on one Gazebo topic; the test ignores the
+    floor. base_link and the lidar are merged into base_footprint, hence the long collision names
+    (from `gz sdf -p` on this file).
+  -->
+  <xacro:macro name="contact" params="name link collision">
+    <gazebo reference="${link}">
+      <sensor name="${name}_contact" type="contact">
+        <update_rate>10</update_rate>
+        <contact><collision>${collision}</collision><topic>/e2e/contacts_gz</topic></contact>
+      </sensor>
+    </gazebo>
+  </xacro:macro>
+  <xacro:contact name="chassis" link="base_link" collision="base_footprint_fixed_joint_lump__base_link_collision"/>
+  <xacro:contact name="lidar" link="base_link" collision="base_footprint_fixed_joint_lump__front_laser_base_link_collision_1"/>
+  <xacro:contact name="front_left_wheel" link="front_left_wheel_link" collision="front_left_wheel_link_collision"/>
+  <xacro:contact name="front_right_wheel" link="front_right_wheel_link" collision="front_right_wheel_link_collision"/>
+  <xacro:contact name="rear_left_wheel" link="rear_left_wheel_link" collision="rear_left_wheel_link_collision"/>
+  <xacro:contact name="rear_right_wheel" link="rear_right_wheel_link" collision="rear_right_wheel_link_collision"/>
+
+  <xacro:include filename="${desc}/urdf/ros2_control.urdf.xacro"/>
+  <xacro:ros2_control/>
+</robot>

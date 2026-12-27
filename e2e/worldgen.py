@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Seed and parameters in, one SDF world and one scenario out. Same seed, same world."""
+import argparse
+import functools
+import heapq
+import json
+import math
+import random
+import sys
+import xml.etree.ElementTree as ET  # inputs are the installed playground world and our own output
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+ROBOT_RADIUS = 0.7  # EasyNav's inscribed radius for the Summit XL
+CELL = 0.2          # grid used for sampling and for the path check
+MAX_ATTEMPTS = 200
+# Models whose collision is one solid block where the map, made with a rendering lidar, shows open
+# floor between the uprights. The CPU lidar sees collisions only, so the robot would be sent into a
+# wall it cannot see from afar. In the generated world their collision is their visual mesh.
+BLOCK_COLLISIONS = ("aws_robomaker_warehouse_ShelfF_01",)
+FUEL = "https://fuel.gazebosim.org/1.0/jrivero/models/"
+# radius: half the footprint diagonal; z: lift so the model sits on the floor. Metres.
+# The first six are ESTIMATES: Fuel was down, so they have not been measured from the models yet.
+PROPS = {
+    "Construction Cone": {"radius": 0.25, "height": 0.60, "z": 0.0},
+    "Construction Barrel": {"radius": 0.30, "height": 1.00, "z": 0.0},
+    "Toolbox": {"radius": 0.30, "height": 0.25, "z": 0.0},
+    "Backpack": {"radius": 0.25, "height": 0.45, "z": 0.0},
+    "Fire Extinguisher": {"radius": 0.15, "height": 0.50, "z": 0.0},
+    "aws_robomaker_warehouse_TrashCanC_01": {"radius": 0.35, "height": 0.80, "z": 0.0},
+    # With a "uri": models the playground already installs, for when the Fuel props are not in the
+    # image. Used only when "prop_models" names them. Sizes from their collision meshes.
+    "aws_robomaker_warehouse_Bucket_01": {"radius": 0.77, "height": 1.40, "z": 0.0,
+                                          "uri": "model://aws_robomaker_warehouse_Bucket_01"},
+    "aws_robomaker_warehouse_PalletJackB_01": {"radius": 0.70, "height": 0.97, "z": 0.0,
+                                               "uri": "model://aws_robomaker_warehouse_PalletJackB_01"},
+}
+STEPS = [(dr, dc, math.hypot(dr, dc)) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc]
+
+
+class WorldgenError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Grid:
+    resolution: float
+    origin: tuple  # x, y of the lower-left corner
+    free: list     # free[row][col], row 0 at the lowest y; occupied and unknown are both False
+
+
+def _read_pgm(path):
+    data, tokens, i = path.read_bytes(), [], 0
+    while len(tokens) < 4:  # magic, width, height, maxval; comments allowed between them
+        while data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b"#":
+            i = data.index(b"\n", i)
+            continue
+        j = i
+        while not data[j:j + 1].isspace():
+            j += 1
+        tokens.append(data[i:j])
+        i = j
+    w, h, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+    if maxval != 255 or tokens[0] not in (b"P5", b"P2"):
+        raise WorldgenError(f"{path}: only 8-bit P5 or P2 maps are supported")
+    px = data[i + 1:i + 1 + w * h] if tokens[0] == b"P5" else bytes(int(t) for t in data[i:].split())
+    if len(px) != w * h:
+        raise WorldgenError(f"{path}: truncated image")
+    return w, h, px
+
+
+@functools.lru_cache(maxsize=None)
+def load_map(map_yaml: Path) -> Grid:
+    meta = yaml.safe_load(Path(map_yaml).read_text())
+    w, h, px = _read_pgm(Path(map_yaml).parent / meta["image"])
+    limit = meta["free_thresh"]
+    occ = (lambda v: v / 255) if meta.get("negate") else (lambda v: (255 - v) / 255)
+    rows = [[occ(v) < limit for v in px[r * w:(r + 1) * w]] for r in range(h)]
+    return Grid(meta["resolution"], (meta["origin"][0], meta["origin"][1]), rows[::-1])  # a PGM starts at the top
+
+
+@functools.lru_cache(maxsize=None)
+def _floor(map_yaml: Path):
+    """Coarse cells where the robot's centre may be, and those of them reachable from the origin."""
+    g = load_map(map_yaml)
+    k = round(CELL / g.resolution)
+    rows, cols = len(g.free) // k, len(g.free[0]) // k
+    free = [[all(all(g.free[r * k + i][c * k:(c + 1) * k]) for i in range(k)) for c in range(cols)] for r in range(rows)]
+    n = math.ceil(ROBOT_RADIUS / CELL)
+    disc = [(dr, dc) for dr in range(-n, n + 1) for dc in range(-n, n + 1) if dr * dr + dc * dc <= n * n]
+    ok = [[True] * cols for _ in range(rows)]
+    for r in range(rows):
+        for c in range(cols):
+            if not free[r][c]:
+                for dr, dc in disc:
+                    if 0 <= r + dr < rows and 0 <= c + dc < cols:
+                        ok[r + dr][c + dc] = False
+    for r in range(rows):  # the map's edge is a wall too
+        for c in range(cols):
+            if min(r, c, rows - 1 - r, cols - 1 - c) < n:
+                ok[r][c] = False
+    origin = _cell(g, 0.0, 0.0)
+    if not (0 <= origin[0] < rows and 0 <= origin[1] < cols and ok[origin[0]][origin[1]]):
+        raise WorldgenError("the map-frame origin is not free: nothing to anchor the sampling to")
+    reach, todo = {origin}, deque([origin])
+    while todo:
+        r, c = todo.popleft()
+        for dr, dc, _ in STEPS:
+            nxt = (r + dr, c + dc)
+            if nxt not in reach and ok[nxt[0]][nxt[1]]:
+                reach.add(nxt)
+                todo.append(nxt)
+    return g, sorted(reach), reach
+
+
+def _cell(g, x, y):
+    return (int((y - g.origin[1]) // CELL), int((x - g.origin[0]) // CELL))
+
+
+def _centre(g, cell):
+    return (round(g.origin[0] + (cell[1] + 0.5) * CELL, 3), round(g.origin[1] + (cell[0] + 0.5) * CELL, 3))
+
+
+def _path(g, reach, props, start, goal):
+    """Cells of the shortest path and its length in metres, or None. Props block a disc of radius + robot."""
+    discs = [(p["x"], p["y"], PROPS[p["model"]]["radius"] + ROBOT_RADIUS) for p in props]
+
+    def blocked(cell):
+        x, y = _centre(g, cell)
+        return any(math.hypot(x - px, y - py) <= rad for px, py, rad in discs)
+
+    a, b = _cell(g, start["x"], start["y"]), _cell(g, goal["x"], goal["y"])
+    if blocked(a) or blocked(b):
+        return None
+    dist, prev, heap, seen = {a: 0.0}, {}, [(0.0, a)], {}
+    while heap:
+        d, cur = heapq.heappop(heap)
+        if cur == b:
+            cells = [cur]
+            while cells[-1] != a:
+                cells.append(prev[cells[-1]])
+            return cells[::-1], d * CELL
+        if d > dist[cur]:
+            continue
+        for dr, dc, cost in STEPS:
+            nxt = (cur[0] + dr, cur[1] + dc)
+            if nxt not in reach:
+                continue
+            if nxt not in seen:
+                seen[nxt] = blocked(nxt)
+            if not seen[nxt] and d + cost < dist.get(nxt, math.inf):
+                dist[nxt], prev[nxt] = d + cost, cur
+                heapq.heappush(heap, (d + cost, nxt))
+    return None
+
+
+def _attempt(rng, g, cells, reach, ov):
+    """One sample of everything the overrides leave open. None when it breaks a rule."""
+    def pose(cell):
+        x, y = _centre(g, cell)
+        return {"x": x, "y": y, "yaw": round(rng.uniform(-math.pi, math.pi), 3)}
+
+    start = ov.get("start") or pose(rng.choice(cells))
+    goal = ov.get("goal") or pose(rng.choice(cells))
+    if math.dist((start["x"], start["y"]), (goal["x"], goal["y"])) < 6.0:
+        return None
+    models = ov.get("prop_models") or sorted(m for m in PROPS if "uri" not in PROPS[m])
+    lidar_noise = ov["lidar_noise"] if "lidar_noise" in ov else round(rng.uniform(0.0, 0.03), 4)
+    if "props" in ov:
+        props, route_props = ov["props"], 0
+    else:
+        props = []
+
+        def fits(p):
+            r = PROPS[p["model"]]["radius"]
+            return (min(math.dist((p["x"], p["y"]), (e["x"], e["y"])) for e in (start, goal)) >= 1.5
+                    and all(math.dist((p["x"], p["y"]), (q["x"], q["y"])) >= r + PROPS[q["model"]]["radius"] + 0.3
+                            for q in props))
+
+        for _ in range(ov["n_props"] if "n_props" in ov else rng.randint(4, 10)):
+            p = {"name": f"prop_{len(props)}", "model": rng.choice(models), **pose(rng.choice(cells))}
+            if not fits(p):
+                return None
+            props.append(p)
+        route_props = ov["route_props"] if "route_props" in ov else int(rng.random() < 0.4)
+        for _ in range(route_props):  # on the path found without it, between 30 % and 70 % of its length
+            found = _path(g, reach, props, start, goal)
+            if not found:
+                return None
+            target, run = rng.uniform(0.3, 0.7) * found[1], 0.0
+            for a, b in zip(found[0], found[0][1:]):
+                run += math.dist(a, b) * CELL
+                if run >= target:
+                    break
+            p = {"name": f"prop_{len(props)}", "model": rng.choice(models), **pose(b)}
+            if not fits(p):
+                return None
+            props.append(p)
+    found = _path(g, reach, props, start, goal)
+    if not found:
+        return None
+    length = round(found[1], 2)
+    return {"start": start, "goal": goal, "props": props, "lidar_noise": lidar_noise, "route_props": route_props,
+            "path_length_m": length, "time_limit_s": 60 + 8 * length, "goal_tolerance_m": 0.5}
+
+
+def _world(base_world, props):
+    root = ET.parse(base_world).getroot()
+    world = root.find("world")
+    physics = world.find("physics")
+    if physics is None:
+        physics = ET.SubElement(world, "physics", name="default", type="ignored")
+    dart = physics.find("dart")
+    if dart is None:
+        dart = ET.SubElement(physics, "dart")
+    for old in dart.findall("collision_detector"):
+        dart.remove(old)
+    ET.SubElement(dart, "collision_detector").text = "bullet"  # the CPU lidar needs it
+    for filename, name in (("gz-sim-cpu-lidar-system", "gz::sim::systems::CpuLidar"),
+                           ("gz-sim-contact-system", "gz::sim::systems::Contact")):
+        ET.SubElement(world, "plugin", filename=filename, name=name)
+    for model in world.findall("model"):
+        inc = model.find("include")
+        name = (inc.findtext("uri") or "").strip().removeprefix("model://") if inc is not None else None
+        if name in BLOCK_COLLISIONS:
+            model.remove(inc)
+            ET.SubElement(model, "static").text = "true"
+            link = ET.SubElement(model, "link", name="link")
+            for kind in ("collision", "visual"):
+                mesh = ET.SubElement(ET.SubElement(ET.SubElement(link, kind, name=kind), "geometry"), "mesh")
+                ET.SubElement(mesh, "uri").text = f"model://{name}/meshes/{name}_visual.DAE"
+    for p in props:
+        inc = ET.SubElement(world, "include")
+        ET.SubElement(inc, "name").text = p["name"]
+        ET.SubElement(inc, "uri").text = PROPS[p["model"]].get("uri", FUEL + p["model"])
+        ET.SubElement(inc, "pose").text = f'{p["x"]} {p["y"]} {PROPS[p["model"]]["z"]} 0 0 {p["yaw"]}'
+        ET.SubElement(inc, "static").text = "true"
+    ET.indent(root)
+    return ET.tostring(root, encoding="unicode")
+
+
+# For --film, and for this warehouse: a camera high above the floor that looks down, whose near plane
+# cuts off everything above 6 m (the lamps), and a mark on the start and on the goal: a disc just above
+# the floor (its top is at z = 0.034) and a ball under the cut, because the camera cannot see the floor
+# of a rack bay. They have no collision, so the robot and its lidar cannot meet them.
+OVERVIEW = """<model name="film_overview"><static>true</static><pose>0 0 120 0 1.5708 0</pose><link name="link">
+<sensor name="camera" type="camera"><topic>film/overview/image</topic><update_rate>5</update_rate>
+<camera><horizontal_fov>0.228</horizontal_fov><image><width>1280</width><height>720</height></image>
+<clip><near>114</near><far>125</far></clip></camera>
+<plugin filename="gz-sim-camera-video-recorder-system" name="gz::sim::systems::CameraVideoRecorder">
+<service>film/overview/record_video</service><use_sim_time>true</use_sim_time><fps>5</fps><bitrate>1000000</bitrate>
+</plugin></sensor></link></model>"""
+MATERIAL = "<material><ambient>{0} 1</ambient><diffuse>{0} 1</diffuse><emissive>{0} 1</emissive></material>"
+MARK = """<model name="film_{name}"><static>true</static><pose>{x} {y} 0 0 0 0</pose><link name="link">
+<visual name="disc"><pose>0 0 0.045 0 0 0</pose>
+<geometry><cylinder><radius>{radius}</radius><length>0.01</length></cylinder></geometry>{material}</visual>
+<visual name="ball"><pose>0 0 5.65 0 0 0</pose>
+<geometry><sphere><radius>0.3</radius></sphere></geometry>{material}</visual>
+</link></model>"""
+
+
+def film(sdf, sc):
+    """The same world with the camera of --film above it, a green mark on the start and a red one on the goal."""
+    root = ET.fromstring(sdf)
+    world = root.find("world")
+    world.append(ET.fromstring(OVERVIEW))
+    for name, rgb, radius in (("start", "0 0.6 0", 0.45), ("goal", "0.8 0 0", sc["goal_tolerance_m"])):
+        world.append(ET.fromstring(MARK.format(name=name, material=MATERIAL.format(rgb), radius=radius, **sc[name])))
+    ET.indent(root)
+    return ET.tostring(root, encoding="unicode")
+
+
+# What an overrides file may hold: the first row is read; the second is what the scenario.json of a
+# run holds besides, so that a run can be replayed from that file.
+OVERRIDES = {"start", "goal", "props", "prop_models", "n_props", "route_props", "lidar_noise",
+             "seed", "path_length_m", "time_limit_s", "goal_tolerance_m"}
+
+
+def generate(seed, base_world, map_yaml, overrides=None):
+    ov = overrides or {}
+    if set(ov) - OVERRIDES:
+        raise WorldgenError(f"unknown keys in the overrides: {sorted(set(ov) - OVERRIDES)}")
+    g, cells, reach = _floor(Path(map_yaml))
+    for key in ("start", "goal"):
+        if key in ov and _cell(g, ov[key]["x"], ov[key]["y"]) not in reach:
+            raise WorldgenError(f"the given {key} is not on free floor reachable from the map origin")
+    for model in [p["model"] for p in ov.get("props", [])] + list(ov.get("prop_models", [])):
+        if model not in PROPS:
+            raise WorldgenError(f"unknown prop model: {model}")
+    rng = random.Random(seed)
+    nothing_to_sample = all(k in ov for k in ("start", "goal", "props"))
+    for _ in range(1 if nothing_to_sample else MAX_ATTEMPTS):
+        sc = _attempt(rng, g, cells, reach, ov)
+        if sc:
+            return _world(base_world, sc["props"]), {"seed": seed, **sc}
+    raise WorldgenError(f"no valid world for seed {seed} with these overrides: no path from start to goal")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--base-world", type=Path, required=True)
+    ap.add_argument("--map", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--overrides", type=Path)
+    a = ap.parse_args(argv)
+    try:
+        sdf, sc = generate(a.seed, a.base_world, a.map, json.loads(a.overrides.read_text()) if a.overrides else None)
+    except WorldgenError as e:
+        print(f"worldgen: {e}", file=sys.stderr)
+        return 2
+    a.out.mkdir(parents=True, exist_ok=True)
+    (a.out / "world.sdf").write_text(sdf)
+    (a.out / "scenario.json").write_text(json.dumps(sc, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

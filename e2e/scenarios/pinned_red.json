@@ -1,0 +1,43 @@
+{
+  "start": {
+    "x": 0.9,
+    "y": -7.7,
+    "yaw": 2.624
+  },
+  "goal": {
+    "x": -5.7,
+    "y": 5.9,
+    "yaw": 1.46
+  },
+  "props": [
+    {
+      "name": "prop_0",
+      "model": "aws_robomaker_warehouse_PalletJackB_01",
+      "x": -2.7,
+      "y": -4.5,
+      "yaw": 2.042
+    },
+    {
+      "name": "prop_1",
+      "model": "aws_robomaker_warehouse_PalletJackB_01",
+      "x": -0.9,
+      "y": -1.1,
+      "yaw": -1.353
+    },
+    {
+      "name": "prop_2",
+      "model": "aws_robomaker_warehouse_Bucket_01",
+      "x": 0.9,
+      "y": -3.3,
+      "yaw": -1.154
+    },
+    {
+      "name": "prop_3",
+      "model": "aws_robomaker_warehouse_PalletJackB_01",
+      "x": -4.5,
+      "y": -7.3,
+      "yaw": 2.958
+    }
+  ],
+  "lidar_noise": 0.0196
+}
