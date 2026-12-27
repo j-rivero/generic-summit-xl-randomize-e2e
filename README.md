@@ -106,8 +106,8 @@ per world on GitHub's hosted runners:
   not fail the workflow.
 
 Each job writes the run's summary on the page of the workflow run and keeps
-its `out/` folder as an artifact with the job's name. The simulation image is
-built once per `Dockerfile` and kept in the repository's container registry.
+its `out/` folder as an artifact with the job's name. Every job builds the
+simulation image first.
 
 ## Topics of a run
 

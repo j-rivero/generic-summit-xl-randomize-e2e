@@ -15,13 +15,9 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 10
     outputs:
       runs: ${{ steps.runs.outputs.runs }}
-      image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v7
       - name: Checks that need no simulation
@@ -34,48 +30,24 @@ jobs:
           read -ra seeds <<< "$SEEDS"
           runs=$(python3 e2e/ci_runs.py "$GITHUB_RUN_ID" "${seeds[@]}")
           echo "runs=$runs" | tee -a "$GITHUB_OUTPUT"
-      # The image is built once per Dockerfile and kept in the repository's registry, so that the runs of
-      # one Dockerfile all use the same packages. Without the Fuel props for now: see the README.
-      - name: Build the simulation image, unless the registry has the one of this Dockerfile
-        id: image
-        env:
-          TOKEN: ${{ github.token }}
-          TAG: ${{ hashFiles('Dockerfile') }}
-        run: |
-          image=ghcr.io/${GITHUB_REPOSITORY,,}/sim:$TAG
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          if docker manifest inspect "$image" > /dev/null 2>&1; then
-            echo "The registry has it: $image"
-          else
-            docker build --target base -t "$image" .
-            docker push "$image"
-          fi
 
   e2e:
     needs: prepare
     name: ${{ matrix.run.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    permissions:
-      contents: read
-      packages: read
     strategy:
       fail-fast: false
       matrix:
         run: ${{ fromJSON(needs.prepare.outputs.runs) }}
     continue-on-error: ${{ matrix.run.red }}  # the world the robot fails in is shown, and does not fail the workflow
     env:
-      SIM_IMAGE: ${{ needs.prepare.outputs.image }}
       CPUSET: ''  # the runner is the limit
     steps:
       - uses: actions/checkout@v7
-      - name: Pull the simulation image
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker pull -q "$SIM_IMAGE"
+      # Without the Fuel props for now: see the README.
+      - name: Build the simulation image
+        run: docker build --target base -t summit-xl-e2e-sim:local .
       - name: Run the test
         env:
           ARGS: ${{ matrix.run.args }}
