@@ -15,6 +15,7 @@ from pathlib import Path
 import yaml
 
 ROBOT_RADIUS = 0.7  # EasyNav's inscribed radius for the Summit XL
+ROOM = 1.0          # what a sampled start, goal and route keep from everything: EasyNav stops the robot at 0.8
 CELL = 0.2          # grid used for sampling and for the path check
 MAX_ATTEMPTS = 200
 # Models whose collision is one solid block where the map, made with a rendering lidar, shows open
@@ -85,14 +86,15 @@ def load_map(map_yaml: Path) -> Grid:
 
 
 @functools.lru_cache(maxsize=None)
-def _floor(map_yaml: Path):
-    """Coarse cells where the robot's centre may be, and those of them reachable from the origin."""
+def _floor(map_yaml: Path, room: float):
+    """Coarse cells whose centre is `room` or more from all the map shows, and those reachable from the origin."""
     g = load_map(map_yaml)
     k = round(CELL / g.resolution)
     rows, cols = len(g.free) // k, len(g.free[0]) // k
     free = [[all(all(g.free[r * k + i][c * k:(c + 1) * k]) for i in range(k)) for c in range(cols)] for r in range(rows)]
-    n = math.ceil(ROBOT_RADIUS / CELL)
-    disc = [(dr, dc) for dr in range(-n, n + 1) for dc in range(-n, n + 1) if dr * dr + dc * dc <= n * n]
+    n = math.ceil(room / CELL)
+    far = room + (CELL - g.resolution) / math.sqrt(2)  # an occupied map cell can be that far from its coarse cell's centre
+    disc = [(dr, dc) for dr in range(-n - 1, n + 2) for dc in range(-n - 1, n + 2) if math.hypot(dr, dc) * CELL < far]
     ok = [[True] * cols for _ in range(rows)]
     for r in range(rows):
         for c in range(cols):
@@ -126,9 +128,9 @@ def _centre(g, cell):
     return (round(g.origin[0] + (cell[1] + 0.5) * CELL, 3), round(g.origin[1] + (cell[0] + 0.5) * CELL, 3))
 
 
-def _path(g, reach, props, start, goal):
-    """Cells of the shortest path and its length in metres, or None. Props block a disc of radius + robot."""
-    discs = [(p["x"], p["y"], PROPS[p["model"]]["radius"] + ROBOT_RADIUS) for p in props]
+def _path(g, reach, props, start, goal, room):
+    """Cells of the shortest path and its length in metres, or None. Props block a disc of radius + room."""
+    discs = [(p["x"], p["y"], PROPS[p["model"]]["radius"] + room) for p in props]
 
     def blocked(cell):
         x, y = _centre(g, cell)
@@ -159,8 +161,12 @@ def _path(g, reach, props, start, goal):
     return None
 
 
-def _attempt(rng, g, cells, reach, ov):
+def _attempt(rng, map_yaml, ov, sampled):
     """One sample of everything the overrides leave open. None when it breaks a rule."""
+    room = ROOM if sampled else ROBOT_RADIUS
+    g, cells, reach = _floor(map_yaml, room)
+    spots = _floor(map_yaml, ROBOT_RADIUS)[1]  # props may stand where the robot fits, also where it has no room
+
     def pose(cell):
         x, y = _centre(g, cell)
         return {"x": x, "y": y, "yaw": round(rng.uniform(-math.pi, math.pi), 3)}
@@ -171,8 +177,16 @@ def _attempt(rng, g, cells, reach, ov):
         return None
     models = ov.get("prop_models") or sorted(m for m in PROPS if "uri" not in PROPS[m])
     lidar_noise = ov["lidar_noise"] if "lidar_noise" in ov else round(rng.uniform(0.0, 0.03), 4)
+    way = [_centre(g, c) for c in _path(g, reach, [], start, goal, room)[0]]  # what the robot drives with no prop in it
+
+    def aside(p):
+        # EasyNav steers round a prop, which no map shows, at 0.7 m and then stops itself at 0.8: none stands by the way
+        return all(math.dist(c, (p["x"], p["y"])) > PROPS[p["model"]]["radius"] + room for c in way)
+
     if "props" in ov:
         props, route_props = ov["props"], 0
+        if sampled and not all(aside(p) for p in props):
+            return None
     else:
         props = []
 
@@ -183,13 +197,17 @@ def _attempt(rng, g, cells, reach, ov):
                             for q in props))
 
         for _ in range(ov["n_props"] if "n_props" in ov else rng.randint(4, 10)):
-            p = {"name": f"prop_{len(props)}", "model": rng.choice(models), **pose(rng.choice(cells))}
-            if not fits(p):
+            model = rng.choice(models)
+            for _ in range(30):  # places tried for one prop
+                p = {"name": f"prop_{len(props)}", "model": model, **pose(rng.choice(spots))}
+                if fits(p) and aside(p):
+                    break
+            else:
                 return None
             props.append(p)
-        route_props = ov["route_props"] if "route_props" in ov else int(rng.random() < 0.4)
-        for _ in range(route_props):  # on the path found without it, between 30 % and 70 % of its length
-            found = _path(g, reach, props, start, goal)
+        route_props = ov.get("route_props", 0)
+        for _ in range(route_props):  # asked for: on the path found without it, between 30 % and 70 % of its length
+            found = _path(g, reach, props, start, goal, room)
             if not found:
                 return None
             target, run = rng.uniform(0.3, 0.7) * found[1], 0.0
@@ -201,10 +219,10 @@ def _attempt(rng, g, cells, reach, ov):
             if not fits(p):
                 return None
             props.append(p)
-    found = _path(g, reach, props, start, goal)
-    if not found:
+    if (route_props or not sampled) and not _path(g, reach, props, start, goal, room):  # else the way itself is free
         return None
-    length = round(found[1], 2)
+    # the robot's own shortest way, which is there when the roomier one is: a replay then gives the same numbers
+    length = round(_path(g, _floor(map_yaml, ROBOT_RADIUS)[2], props, start, goal, ROBOT_RADIUS)[1], 2)
     return {"start": start, "goal": goal, "props": props, "lidar_noise": lidar_noise, "route_props": route_props,
             "path_length_m": length, "time_limit_s": 60 + 8 * length, "goal_tolerance_m": 0.5}
 
@@ -285,17 +303,19 @@ def generate(seed, base_world, map_yaml, overrides=None):
     ov = overrides or {}
     if set(ov) - OVERRIDES:
         raise WorldgenError(f"unknown keys in the overrides: {sorted(set(ov) - OVERRIDES)}")
-    g, cells, reach = _floor(Path(map_yaml))
+    # A world given in full, a pinned one or the scenario.json of a run, is taken as it is: it only has to fit the robot
+    sampled = not all(k in ov for k in ("start", "goal", "props"))
+    room = ROOM if sampled else ROBOT_RADIUS
+    g, _, reach = _floor(Path(map_yaml), room)
     for key in ("start", "goal"):
         if key in ov and _cell(g, ov[key]["x"], ov[key]["y"]) not in reach:
-            raise WorldgenError(f"the given {key} is not on free floor reachable from the map origin")
+            raise WorldgenError(f"the given {key} is not on floor {room} m from all the map shows and reachable from its origin")
     for model in [p["model"] for p in ov.get("props", [])] + list(ov.get("prop_models", [])):
         if model not in PROPS:
             raise WorldgenError(f"unknown prop model: {model}")
     rng = random.Random(seed)
-    nothing_to_sample = all(k in ov for k in ("start", "goal", "props"))
-    for _ in range(1 if nothing_to_sample else MAX_ATTEMPTS):
-        sc = _attempt(rng, g, cells, reach, ov)
+    for _ in range(MAX_ATTEMPTS if sampled else 1):
+        sc = _attempt(rng, Path(map_yaml), ov, sampled)
         if sc:
             return _world(base_world, sc["props"]), {"seed": seed, **sc}
     raise WorldgenError(f"no valid world for seed {seed} with these overrides: no path from start to goal")

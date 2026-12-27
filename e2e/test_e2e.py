@@ -18,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 from ci_runs import runs  # noqa: E402
 from run_scenario import EXIT, FILM, other_model, record, run_params, verdict  # noqa: E402
+import worldgen  # noqa: E402
 from worldgen import OVERRIDES, PROPS, WorldgenError, film, generate, load_map  # noqa: E402
 
 RES, N = 0.05, 400  # a 20 m x 20 m map whose origin is (-10, -10)
@@ -151,12 +152,42 @@ class Worldgen(unittest.TestCase):
         self.assertEqual(generate(99, W, M, sc), (sdf, {**sc, "seed": 99, "route_props": 0}))
 
     def test_too_many_props_raise_instead_of_looping(self):
-        with self.assertRaises(WorldgenError):
-            generate(1, W, M, {"n_props": 60})
+        with mock.patch.object(worldgen, "MAX_ATTEMPTS", 3), self.assertRaises(WorldgenError):  # 200 take 15 s
+            generate(1, W, M, {"n_props": 150})
 
     def test_unknown_prop_model_raises(self):
         with self.assertRaises(WorldgenError):
             generate(1, W, M, {"prop_models": ["No Such Model"]})
+
+    def test_a_sampled_world_keeps_a_metre_of_room(self):
+        g = load_map(M)
+        walls = [(-10 + (c + 0.5) * RES, -10 + (r + 0.5) * RES)
+                 for r, row in enumerate(g.free) for c, free in enumerate(row) if not free]
+        for seed in range(1, 21):
+            sc = generate(seed, W, M)[1]
+            for end in (sc["start"], sc["goal"]):
+                self.assertGreaterEqual(min(math.dist(xy(end), w) for w in walls), 1.0, (seed, end))
+                for p in sc["props"]:
+                    self.assertGreaterEqual(math.dist(xy(end), xy(p)) - PROPS[p["model"]]["radius"], 1.0, (seed, p))
+
+    def test_no_sampled_prop_stands_by_the_way(self):
+        g, _, roomy = worldgen._floor(M, worldgen.ROOM)
+        counts = set()
+        for seed in range(1, 21):
+            sc = generate(seed, W, M)[1]
+            counts.add(len(sc["props"]))
+            self.assertEqual(sc["route_props"], 0)  # a prop on the way is for a scenario file to ask for
+            way = worldgen._path(g, roomy, [], sc["start"], sc["goal"], worldgen.ROOM)[0]
+            for p in sc["props"]:
+                near = min(math.dist(worldgen._centre(g, c), xy(p)) for c in way) - PROPS[p["model"]]["radius"]
+                self.assertGreater(near, 1.0, (seed, p))
+        self.assertEqual((min(counts), max(counts)), (4, 10))  # and there are as many of them as before
+
+    def test_a_world_given_in_full_only_needs_room_for_the_robot(self):
+        close = {"start": {"x": 4.1, "y": 0.1, "yaw": 0}, "goal": {"x": 4.1, "y": 8.1, "yaw": 0}}  # 1 m from the wall
+        self.assertEqual(generate(1, W, M, {**close, "props": []})[1]["start"], close["start"])
+        with self.assertRaises(WorldgenError):
+            generate(1, W, M, close)  # the props are sampled, so the world is, and it wants more room
 
     def test_the_scenario_files_hold_known_keys_and_models(self):
         files = {f.name: json.loads(f.read_text()) for f in (Path(__file__).parent / "scenarios").glob("*.json")}

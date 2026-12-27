@@ -92,9 +92,9 @@ filmed run is slow: on eight CPUs it ran at 0.05 to 0.07 of real time (14.5 s
 of simulation in 3 min 47 s), and a filmed test gets ten times the usual
 wall-clock limit.
 
-Do not take the verdict of a filmed run for the test's. Seed 3 of the local
-props passed in 24.0 s without `--film` and stalled at its start in its one
-filmed run; seed 1 passed both ways.
+Do not take the verdict of a filmed run for the test's. One world passed in
+24.0 s without `--film` and stalled at its start in its one filmed run;
+another passed both ways.
 
 ## On GitHub
 
@@ -105,8 +105,8 @@ per world on GitHub's hosted runners:
 - Three seeds drawn from the number of the workflow run, with the warehouse's
   own props, so that a job does not depend on Fuel. A re-run repeats them, and
   a manual start can name its own seeds.
-- `pinned_red.json`, the world the robot fails in. A failure of this job does
-  not fail the workflow.
+- `pinned_red.json`, a world the robot fails in most of the time (see below).
+  A failure of this job does not fail the workflow.
 
 Each job writes the run's summary on the page of the workflow run and keeps
 its `out/` folder as an artifact with the job's name. Every job builds the
@@ -151,6 +151,20 @@ A scenario file fixes any of `start`, `goal`, `props`, `n_props`,
 `prop_models`, `route_props` and `lidar_noise`; the seed decides the rest.
 A key it does not know is an error.
 
+A world the seed has a part in keeps room. Its start, its goal and the way
+between them are 1 m or more from everything the map shows, and every prop
+stands 1 m or more off that way. The reason is in EasyNav's configuration: it
+stops the robot when something is nearer than 0.8 m, and it steers round a
+prop, which no map shows, at 0.7 m. With less room a run tests that reflex
+more than the navigation: 4 random worlds of 10 timed out that way, and with
+the rule 12 of 12 passed.
+
+No prop is put on the way unless the file asks for it with `route_props`;
+about every second such world timed out. A file that gives `start`, `goal`
+and `props` is taken as it is, as long as the robot (0.7 m) fits. That is how
+the two pinned worlds are kept, and how the `scenario.json` of any run
+replays it.
+
 The robot, the warehouse and the navigation configuration come from
 `easynav_playground_summit` (Robotnik's Summit XL model, the AWS RoboMaker
 small warehouse world). The props are PBR models from Gazebo Fuel.
@@ -175,11 +189,12 @@ ground. The toolbox is 0.299 m tall. `pinned_collision.json` puts one on the
 route: the robot drives into it about 10 s after the start, and the run ends
 with `failed: collision`. It did so four times out of four.
 
-`pinned_red.json` is seed 2 of the local props, fixed: the goal is in a bay
-of the rack. The way in passes a rack upright at 0.78 m, EasyNav calls 0.8 m
-too close, stops, backs off, tries again, and the run ends with
-`failed: timeout` 3.3 m from the goal. It failed four times out of four. The
-margin is 2 cm, so another version of the packages may let it through.
+`pinned_red.json` is a world from before random worlds kept 1 m of room: the
+goal is in a bay of the rack. The way in passes a rack upright at 0.78 m,
+EasyNav calls 0.8 m too close, stops, backs off, tries again, and the run
+ends with `failed: timeout` 3.3 m from the goal. The margin is 2 cm, and it
+shows: the world failed four times out of four on a desktop machine, and on
+GitHub's runners it failed once and passed once.
 
 ## Licence
 
