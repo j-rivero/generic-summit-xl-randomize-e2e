@@ -94,6 +94,21 @@ Do not take the verdict of a filmed run for the test's. Seed 3 of the local
 props passed in 24.0 s without `--film` and stalled at its start in its one
 filmed run; seed 1 passed both ways.
 
+## On GitHub
+
+`.github/workflows/e2e.yml` runs on every push to `main` and by hand (Actions,
+e2e, Run workflow). After the checks that need no simulation, it runs one job
+per world on GitHub's hosted runners:
+
+- Three seeds drawn from the number of the workflow run, with the warehouse's
+  own props. A re-run repeats them, and a manual start can name its own seeds.
+- `pinned_red.json`, the world the robot fails in. A failure of this job does
+  not fail the workflow.
+
+Each job writes the run's summary on the page of the workflow run and keeps
+its `out/` folder as an artifact with the job's name. The simulation image is
+built once per `Dockerfile` and kept in the repository's container registry.
+
 ## Topics of a run
 
 The container is on the host's network with `ROS_DOMAIN_ID=77` (set the
@@ -125,6 +140,7 @@ topics tell what happened in a run:
 | `e2e/scenarios/clear.json` | No props: the route alone |
 | `e2e/scenarios/local_props.json` | Props from the warehouse's own models, for an image built without Fuel |
 | `e2e/scenarios/pinned_red.json` | A fixed world the robot fails in (see below) |
+| `.github/workflows/e2e.yml`, `e2e/ci_runs.py` | The same job on GitHub's runners, and the worlds each workflow run gets |
 | `e2e/test_e2e.py` | Checks of the generator, the judge and the job script; no ROS and no Docker needed: `python3 -m unittest discover -s e2e -p 'test_*.py'` |
 
 A scenario file fixes any of `start`, `goal`, `props`, `n_props`,

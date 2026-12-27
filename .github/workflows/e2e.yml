@@ -1,0 +1,93 @@
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds to run in place of the three random ones, separated by spaces
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      runs: ${{ steps.runs.outputs.runs }}
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Checks that need no simulation
+        run: python3 -m unittest discover -s e2e -p 'test_*.py'
+      - name: Choose the worlds
+        id: runs
+        env:
+          SEEDS: ${{ inputs.seeds }}
+        run: |
+          read -ra seeds <<< "$SEEDS"
+          runs=$(python3 e2e/ci_runs.py "$GITHUB_RUN_ID" "${seeds[@]}")
+          echo "runs=$runs" | tee -a "$GITHUB_OUTPUT"
+      # The image is built once per Dockerfile and kept in the repository's registry, so that the runs of
+      # one Dockerfile all use the same packages. Without the Fuel props for now: see the README.
+      - name: Build the simulation image, unless the registry has the one of this Dockerfile
+        id: image
+        env:
+          TOKEN: ${{ github.token }}
+          TAG: ${{ hashFiles('Dockerfile') }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}/sim:$TAG
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "The registry has it: $image"
+          else
+            docker build --target base -t "$image" .
+            docker push "$image"
+          fi
+
+  e2e:
+    needs: prepare
+    name: ${{ matrix.run.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.prepare.outputs.runs) }}
+    continue-on-error: ${{ matrix.run.red }}  # the world the robot fails in is shown, and does not fail the workflow
+    env:
+      SIM_IMAGE: ${{ needs.prepare.outputs.image }}
+      CPUSET: ''  # the runner is the limit
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pull the simulation image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull -q "$SIM_IMAGE"
+      - name: Run the test
+        env:
+          ARGS: ${{ matrix.run.args }}
+        run: |
+          read -ra args <<< "$ARGS"
+          ./run_job.sh "${args[@]}"
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; sed -n '/^== run/,$p' out/*/job.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.run.name }}
+          path: out/

@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
+from ci_runs import runs  # noqa: E402
 from run_scenario import EXIT, FILM, other_model, record, run_params, verdict  # noqa: E402
 from worldgen import PROPS, WorldgenError, film, generate, load_map  # noqa: E402
 
@@ -383,6 +384,22 @@ class Job(unittest.TestCase):
         self.assertEqual(rc, 2, out)
         self.assertIn("e2e-sim", out)
         self.assertNotIn("--name", self.calls())
+
+
+class Ci(unittest.TestCase):
+    def test_a_run_id_gives_three_seeds_and_the_failing_world(self):
+        a = runs(123)
+        self.assertEqual(a, runs("123"))  # a re-run of the workflow repeats its worlds
+        self.assertNotEqual(a, runs(124))
+        self.assertEqual([r["red"] for r in a], [False, False, False, True])
+        self.assertEqual(len({r["name"] for r in a}), 4)  # the name is the job's and its artifact's
+        for r in a:
+            self.assertTrue((Path(__file__).parent.parent / r["args"].split("--scenario ")[1]).is_file(), r)
+
+    def test_given_seeds_replace_the_random_ones_and_must_be_numbers(self):
+        self.assertEqual([r["args"].split()[1] for r in runs(1, ["7", "42"])[:-1]], ["7", "42"])
+        with self.assertRaises(ValueError):
+            runs(1, ["7;id"])
 
 
 if __name__ == "__main__":
