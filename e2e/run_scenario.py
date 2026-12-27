@@ -56,6 +56,7 @@ def record(start):
 
 def _watch(sc, launch, deadline, log, on_ready=None):
     """Send the goal once the stack is ready and judge the run. Returns (status, reason, facts)."""
+    import atexit
     import math
     import threading
     import time
@@ -96,7 +97,10 @@ def _watch(sc, launch, deadline, log, on_ready=None):
     TransformListener(tf, node)
     pub_scenario.publish(String(data=__import__("json").dumps(sc)))
     pub_result.publish(String(data="running"))
-    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+    spin = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+    spin.start()
+    # Left spinning, that thread now and then crashes Python on its way out: exit code 139 after a verdict
+    atexit.register(lambda: (rclpy.try_shutdown(), spin.join(5)))
 
     goal = PoseStamped()
     goal.header.frame_id = "map"
