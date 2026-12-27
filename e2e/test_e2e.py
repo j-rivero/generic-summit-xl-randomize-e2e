@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -294,10 +295,19 @@ host_of() { local t=$1; shift; for a in "$@"; do case $a in *:"$t") echo "${a%:"
 case $1 in
   ps)
     n=$(printf '%s\n' "$@" | sed -n 's/^name=^\(.*\)\$$/\1/p')
-    [ -e "$FAKE/c/$n" ] && echo x ;;
+    if [ -e "$FAKE/c/$n" ]; then
+      case " $* " in *" -aq "*) echo x ;; *) [ "$(cat "$FAKE/c/$n")" = running ] && echo x ;; esac
+    fi ;;
   run)
     n=$(arg_after --name "$@")
     case $n in
+      insaion-agent)
+        [ -e "$FAKE/agent_fail" ] && exit 125
+        state=$(host_of /var/lib/insaion-agent "$@")
+        mkdir -p "$state/cache" && echo x > "$state/cache/left_by_the_agent"
+        [ -e "$FAKE/agent_new_token" ] && cat "$FAKE/agent_new_token" > "$state/device_token.txt"
+        if [ -e "$FAKE/agent_dies" ]; then echo exited > "$FAKE/c/$n"; else echo running > "$FAKE/c/$n"; fi
+        echo x ;;
       e2e-sim)
         echo running > "$FAKE/c/$n"
         out=$(host_of /out "$@"); shm=$(host_of /dev/shm "$@")
@@ -328,32 +338,45 @@ case $1 in
         set +f
         sh -c "$script" "${rest[@]}" ;;
     esac ;;
-  stop) rm -f "$FAKE/c/${*: -1}" ;;
+  stop) n=${*: -1}; if [ "$n" = e2e-sim ]; then rm -f "$FAKE/c/$n"; elif [ -e "$FAKE/c/$n" ]; then echo exited > "$FAKE/c/$n"; fi ;;
+  logs) cat "$FAKE/agent_logs" 2>/dev/null ;;
+  inspect) cat "$FAKE/agent_rc" 2>/dev/null || echo 0 ;;
+  rm) rm -f "$FAKE/c/${*: -1}" ;;
 esac
 exit 0
 """
+UPLOADED = "[ExitUpload] Recording uploaded (batch 5a2f).\n"  # the agent's line, as INSAION documents it
 
 
 class Job(unittest.TestCase):
-    """run_job.sh with a stand-in for docker: what it starts, stops and leaves, and its exit code."""
+    """run_job.sh with stand-ins for docker and pass: what it starts, stops and leaves, and its exit code."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.fake, self.run_dir, bin_ = self.tmp / "fake", self.tmp / "run", self.tmp / "bin"
-        for d in (self.fake / "c", self.run_dir, bin_):
+        for d in (self.fake / "c", self.fake / "store", self.run_dir, bin_):
             d.mkdir(parents=True)
         (self.fake / "log").write_text("")
         (bin_ / "docker").write_text(FAKE_DOCKER)
-        (bin_ / "docker").chmod(0o755)
+        (bin_ / "pass").write_text('#!/bin/sh\n[ "$1" = show ] && cat "$FAKE/store/$2"\n')
+        (bin_ / "sleep").write_text('#!/bin/sh\n[ "$1" = 15 ] && exit 0  # the wait for the agent\nexec /bin/sleep "$@"\n')
+        for f in bin_.iterdir():
+            f.chmod(0o755)
         self.script = shutil.copy(Path(__file__).parent.parent / "run_job.sh", self.tmp)
-        keep = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+        self.canary = uuid.uuid4().hex  # stands for the device token; made here so that no file holds one
+        (self.fake / "store/id").write_text("dev-1\n")
+        (self.fake / "store/token").write_text(self.canary + "\n")
+        keep = {k: v for k, v in os.environ.items() if not k.startswith(("INSAION_", "BASH_ENV"))}
         self.env = {**keep, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE": str(self.fake), "FAKE_ROOT": str(self.tmp),
-                    "JOB_TMP": str(self.run_dir), "TMPDIR": str(self.run_dir), "SIM_IMAGE": "sim-image"}
+                    "JOB_TMP": str(self.run_dir), "TMPDIR": str(self.run_dir), "SIM_IMAGE": "sim-image",
+                    "AGENT_IMAGE": "agent-image"}
+        self.agent = {f"INSAION_PASS_{k.upper()}": k for k in ("id", "token")}  # the names of the two entries
 
-    def job(self, *args):
-        r = subprocess.run(["bash", self.script, *args], env=self.env, capture_output=True, text=True, timeout=120)
+    def job(self, *args, **env):
+        r = subprocess.run(["bash", self.script, *args], env={**self.env, **env}, capture_output=True, text=True,
+                           timeout=120)
         return r.returncode, r.stdout + r.stderr
 
     def calls(self):
@@ -363,40 +386,119 @@ class Job(unittest.TestCase):
         """What a job left behind: containers, and files in its temporary folder."""
         return sorted(f.name for f in (self.fake / "c").iterdir()), sorted(f.name for f in self.run_dir.iterdir())
 
-    def test_the_test_runs_and_nothing_is_left(self):
+    def test_without_credentials_the_test_runs_alone(self):
         rc, out = self.job("--seed", "1")
         self.assertEqual(rc, 0, out)
         self.assertIn("--name e2e-sim", self.calls())
+        self.assertNotIn("--name insaion-agent", self.calls())
+        self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+
+    def folder(self):
+        """The two files as registering a device leaves them, with a made-up token."""
+        d = self.tmp / "device"
+        d.mkdir(mode=0o700)
+        (d / "device_id.txt").write_text("dev-1")
+        (d / "device_token.txt").write_text(self.canary)
+        return {"INSAION_CREDS_DIR": str(d)}
+
+    def test_credentials_can_come_from_a_folder(self):
+        (self.fake / "agent_logs").write_text(UPLOADED)
+        rc, out = self.job("--seed", "1", **self.folder())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--name insaion-agent", self.calls())
+        self.assertIn("upload    uploaded", out)
+        self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+        self.assertEqual((self.tmp / "device/device_token.txt").read_text(), self.canary)
+        self.assertNotIn("changed", out)
+
+    def test_a_token_the_agent_replaced_is_kept_in_the_folder(self):
+        # The job's copy dies with the job; without this the device could not be used again
+        (self.fake / "agent_logs").write_text(UPLOADED)
+        new = uuid.uuid4().hex
+        (self.fake / "agent_new_token").write_text(new)
+        rc, out = self.job("--seed", "1", **self.folder())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed the device token", out)
+        self.assertEqual((self.tmp / "device/device_token.txt").read_text(), new)
+        self.assertNotIn(new, out)
+        self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+
+    def test_with_credentials_the_agent_records_and_nothing_is_left(self):
+        (self.fake / "agent_logs").write_text(UPLOADED)
+        rc, out = self.job("--seed", "1", **self.agent)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("stop -t 360 insaion-agent", self.calls())
+        self.assertIn(UPLOADED.strip(), out)
         self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
         shm = re.findall(r"-v (\S+):/dev/shm", self.calls())
-        self.assertEqual(len(shm), 1, self.calls())
-        self.assertNotEqual(shm[0], "/dev/shm")  # the job's folder, not the host's
+        self.assertEqual(len(shm), 2, self.calls())
+        self.assertEqual(shm[0], shm[1])  # the two containers share one folder ...
+        self.assertNotEqual(shm[0], "/dev/shm")  # ... of the job, not the host's
 
-    def test_a_signal_still_stops_the_container_and_leaves_nothing(self):
+    def test_a_signal_with_the_agent_running_still_stops_it_and_uploads(self):
+        (self.fake / "agent_logs").write_text(UPLOADED)
         (self.fake / "sim_hangs").touch()
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(sig.name):
                 (self.fake / "log").write_text("")
                 (self.fake / "sim_started").unlink(missing_ok=True)
-                p = subprocess.Popen(["bash", self.script, "--seed", "1"], env=self.env,
+                p = subprocess.Popen(["bash", self.script, "--seed", "1"], env={**self.env, **self.agent},
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 deadline = time.monotonic() + 20
                 while not (self.fake / "sim_started").exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 os.killpg(p.pid, sig)  # as Ctrl-C does: the whole group gets it
                 self.assertEqual(p.wait(timeout=60), 128 + sig)
-                self.assertIn("stop -t 10 e2e-sim", self.calls())
+                self.assertIn("stop -t 360 insaion-agent", self.calls())
+                self.assertIn(UPLOADED.strip(), next(self.tmp.glob("out/*/job.log")).read_text())
                 self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
 
+    def test_the_token_in_the_log_is_exit_4(self):
+        (self.fake / "agent_logs").write_text(f"[ExitUpload] Recording uploaded with {self.canary}\n")
+        rc, out = self.job("--seed", "1", **self.agent)
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+        # The log is kept as an artifact on GitHub, which anyone can download: it must not outlive the job
+        self.assertEqual(list(Path(self.script).parent.glob("out/*/job.log")), [])
+
+    def test_an_agent_that_does_not_start_is_a_harness_error(self):
+        for knob in ("agent_fail", "agent_dies"):
+            with self.subTest(knob):
+                (self.fake / "log").write_text("")
+                (self.fake / knob).touch()
+                rc, out = self.job("--seed", "1", **self.agent)
+                (self.fake / knob).unlink()
+                self.assertEqual(rc, 2, out)
+                self.assertNotIn("--name e2e-sim", self.calls())  # no test that nothing records
+                self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+
+    def test_passed_but_not_uploaded_is_exit_3(self):
+        rc, out = self.job("--seed", "1", **self.agent)  # agent exit 0 and no upload line: the switch is off
+        self.assertEqual(rc, 3, out)
+        (self.fake / "agent_logs").write_text("The recording is not uploaded: quota_exceeded\n")
+        (self.fake / "agent_rc").write_text("75\n")
+        rc, out = self.job("--seed", "1", **self.agent)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("quota_exceeded", out)
+        (self.fake / "sim_rc").write_text("1\n")  # a failed test keeps its own code, and still says so
+        rc, out = self.job("--seed", "1", **self.agent)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not uploaded", out)
+
     def test_harness_problems_exit_2_not_1(self):
+        first = next(iter(self.agent))
         cases = {
-            "--seed without a value": ["--seed"],
-            "scenario file missing": ["--scenario", str(self.tmp / "nope.json")],
+            "--seed without a value": (["--seed"], {}),
+            "scenario file missing": (["--scenario", str(self.tmp / "nope.json")], {}),
+            "one credential variable alone": (["--seed", "1"], {first: self.agent[first]}),
+            "pass entry missing": (["--seed", "1"], {**self.agent, first: "nope"}),
+            "a folder and pass entries": (["--seed", "1"], {**self.agent, **self.folder()}),
+            "a folder without the two files": (["--seed", "1"], {"INSAION_CREDS_DIR": str(self.tmp)}),
         }
-        for name, args in cases.items():
+        for name, (args, env) in cases.items():
             with self.subTest(name):
                 (self.fake / "log").write_text("")
-                rc, out = self.job(*args)
+                rc, out = self.job(*args, **env)
                 self.assertEqual(rc, 2, out)
                 self.assertNotIn("--name", self.calls())  # no container was started
                 self.assertLessEqual(set(self.left()[1]), {"e2e-job.lock"})
@@ -420,10 +522,10 @@ class Job(unittest.TestCase):
         self.assertEqual(self.calls(), "")  # it touched nothing of the first job
 
     def test_a_leftover_container_is_refused_by_name(self):
-        (self.fake / "c/e2e-sim").write_text("exited")
+        (self.fake / "c/insaion-agent").write_text("exited")
         rc, out = self.job("--seed", "1")
         self.assertEqual(rc, 2, out)
-        self.assertIn("e2e-sim", out)
+        self.assertIn("insaion-agent", out)
         self.assertNotIn("--name", self.calls())
 
 

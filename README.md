@@ -1,7 +1,9 @@
 # Randomized end-to-end navigation tests for the Summit XL
 
 End-to-end navigation tests in simulation, each in a world that a seed
-generates.
+generates. The [INSAION agent](https://docs.insaion.com/agent/ci-simulation)
+can record every run, so that a failed one can be opened and understood
+afterwards.
 
 A Robotnik Summit XL running [EasyNav](https://github.com/EasyNavigation)
 drives to a goal through a warehouse in Gazebo Jetty (ROS 2 Lyrical). A seed
@@ -53,13 +55,15 @@ A seed gives the same world only with the same image.
 | --- | --- |
 | 0 | Passed |
 | 1 | Failed: `timeout` or `collision` |
-| 2 | The harness had a problem and nothing was judged: `not_ready`, `stack_died`, `wall_timeout`, `worldgen`, a wrong argument, another job running, a container of an earlier job still there, a simulation container that ended in any other way |
+| 2 | The harness had a problem and nothing was judged: `not_ready`, `stack_died`, `wall_timeout`, `worldgen`, a wrong argument, another job running, a container of an earlier job still there, credentials that could not be read, an agent that did not start, a simulation container that ended in any other way |
+| 3 | Passed, but the recording was not uploaded |
+| 4 | The device token was found in the job log, which is then deleted |
 | 130 | Interrupted with Ctrl-C |
 
 Time limits are in simulation time, so a slow machine does not fail a test.
-The container is pinned to four CPUs (`CPUSET=0-3`), which is what a GitHub
+Both containers are pinned to four CPUs (`CPUSET=0-3`), which is what a GitHub
 hosted runner has. One job runs at a time; a second one is refused. Ctrl-C
-stops the test and its container.
+stops the test and then the agent, as after any run.
 
 Measured on four CPUs of a desktop machine: once the robot moves, the
 simulation runs at 0.62 to 0.65 of real time (the summary prints the average
@@ -112,13 +116,77 @@ per world on GitHub's hosted runners:
 
 Each job writes the run's summary on the page of the workflow run and keeps
 its `out/` folder as an artifact with the job's name. Every job builds the
-simulation image first.
+simulation image first. When the repository holds an INSAION device's
+credentials, every job is recorded too (see below).
 
-## Topics of a run
+## Record the runs with INSAION
 
-The container is on the host's network with `ROS_DOMAIN_ID=77` (set the
-variable to change it) and discovery limited to the local host. These ROS 2
-topics tell what happened in a run:
+One INSAION device records one run at a time, and two agents with the same
+credentials disconnect each other: register one device for each machine that
+runs the tests, such as one for your desk and one for GitHub.
+
+1. In INSAION: Devices, Add Device, Docker. Copy the enrollment key out of
+   the command it shows, and start the agent with a folder of your own as its
+   state folder:
+
+   ```bash
+   mkdir -p -m 700 ~/.config/insaion-ci
+   read -rsp 'Enrollment key: ' ENROLLMENT_KEY && export ENROLLMENT_KEY
+   docker run -d --name insaion-agent --network host --pid host \
+     -v /proc:/host/proc:ro -v /sys:/host/sys:ro -v /etc:/host/etc:ro \
+     -v ~/.config/insaion-ci:/var/lib/insaion-agent \
+     -e ENROLLMENT_KEY ghcr.io/insaion/agent:v1.5.1-lyrical
+   ```
+
+   When the Add Device page shows the device online, remove the container
+   and take the folder, which belongs to root, for yourself:
+
+   ```bash
+   docker rm -f insaion-agent
+   unset ENROLLMENT_KEY
+   docker run --rm -v ~/.config/insaion-ci:/d --entrypoint chown \
+     ghcr.io/insaion/agent:v1.5.1-lyrical -R "$(id -u):$(id -g)" /d
+   ```
+
+   It now holds `device_id.txt` and `device_token.txt`. The token is a
+   secret: whoever has it can send data as the device.
+2. Give the folder to the job:
+
+   ```bash
+   INSAION_CREDS_DIR=~/.config/insaion-ci ./run_job.sh --seed 7
+   ```
+
+   The job copies the two files into a folder in memory for the agent and
+   deletes the copy when it ends. If the agent replaced the token during the
+   run, the job says so and saves the new one in your folder. Without the
+   variable the test runs with no agent.
+
+   The two values can also come from [pass](https://www.passwordstore.org/),
+   and then never reach a disk: set `INSAION_PASS_ID` and
+   `INSAION_PASS_TOKEN` to the names of the two entries instead. A token
+   that the agent replaces is lost that way, so never use "Rotate
+   credentials" on such a device.
+3. After the first run, in the device's Config tab under Data Collection,
+   tick Record for the topics below, and under Rolling buffer settings,
+   Uploads, switch on "Automatic upload when a recording ends".
+
+On GitHub the two values are repository secrets (Settings, Secrets and
+variables, Actions), `INSAION_DEVICE_ID` and `INSAION_DEVICE_TOKEN`:
+
+```bash
+gh secret set INSAION_DEVICE_ID < ~/.config/insaion-ci/device_id.txt
+gh secret set INSAION_DEVICE_TOKEN < ~/.config/insaion-ci/device_token.txt
+```
+
+With them the workflow records every job, and runs the jobs one after the
+other instead of side by side. Without them, as in a fork, it runs as before
+and records nothing. A token that the agent replaces during a job on GitHub
+is lost with the runner: the next job is then refused, and the device has to
+be registered again.
+
+The job stops the agent after the test, pass or fail, and the agent uploads the
+recording then. Runs are found in INSAION by time: the summary prints the start
+and the end in UTC and the agent's upload lines.
 
 | Topic | What it shows |
 | --- | --- |
@@ -137,7 +205,7 @@ topics tell what happened in a run:
 | File | What it does |
 | --- | --- |
 | `Dockerfile` | Released packages only, plus the props from Gazebo Fuel so that a run never downloads anything |
-| `run_job.sh` | The whole job: the test in its container, the clean-up, the summary |
+| `run_job.sh` | The whole job: agent, test, upload, summary |
 | `e2e/worldgen.py` | Seed and overrides in, `world.sdf` and `scenario.json` out. It rejects worlds with no path wide enough for the robot |
 | `e2e/run_scenario.py` | Starts the stack, sends the goal, judges from the true pose and the contacts |
 | `e2e/e2e.launch.yaml`, `e2e/summit_e2e.urdf.xacro`, `e2e/bridge.yaml` | Gazebo headless, the robot with its sensors, the bridges, EasyNav |
