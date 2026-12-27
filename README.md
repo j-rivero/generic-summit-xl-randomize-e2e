@@ -28,11 +28,13 @@ Gazebo Fuel, and then a seed needs no scenario file:
 ```bash
 docker build -t summit-xl-e2e-sim:local .
 ./run_job.sh --seed 7
+./run_job.sh --scenario e2e/scenarios/pinned_collision.json       # a world where the robot hits a toolbox
 ```
 
-**Not run yet:** Fuel was down while this was written. The Fuel layer has never
-been built, and the sizes of the six Fuel props in `e2e/worldgen.py` are
-estimates until they are measured from the downloaded models.
+The six props are a cone, a barrel, a toolbox, a backpack, a fire extinguisher
+and a trash can. Their sizes in `e2e/worldgen.py` are measured from their
+collision meshes. The build needs Gazebo Fuel to answer; a run does not, and
+works with no network.
 
 `run_job.sh` prints a summary and leaves the run in `out/<time>-<name>/`:
 
@@ -64,7 +66,7 @@ simulation runs at 0.62 to 0.65 of real time (the summary prints the average
 of the whole run, start included: 0.47 to 0.59). A passing run takes 14 to
 31 s of simulation (35 to 60 s of wall-clock time) for 6 to 13 m; a run that
 times out takes its whole limit (60 s plus 8 s per metre of route), 3 to
-6 minutes. The image without the Fuel props is 5.9 GB.
+6 minutes. The image is 5.9 GB; the Fuel props are 12 MB of it.
 
 ## Film a run
 
@@ -101,7 +103,8 @@ e2e, Run workflow). After the checks that need no simulation, it runs one job
 per world on GitHub's hosted runners:
 
 - Three seeds drawn from the number of the workflow run, with the warehouse's
-  own props. A re-run repeats them, and a manual start can name its own seeds.
+  own props, so that a job does not depend on Fuel. A re-run repeats them, and
+  a manual start can name its own seeds.
 - `pinned_red.json`, the world the robot fails in. A failure of this job does
   not fail the workflow.
 
@@ -140,6 +143,7 @@ topics tell what happened in a run:
 | `e2e/scenarios/clear.json` | No props: the route alone |
 | `e2e/scenarios/local_props.json` | Props from the warehouse's own models, for an image built without Fuel |
 | `e2e/scenarios/pinned_red.json` | A fixed world the robot fails in (see below) |
+| `e2e/scenarios/pinned_collision.json` | A fixed world where the robot hits a prop (see below); it needs the Fuel props |
 | `.github/workflows/e2e.yml`, `e2e/ci_runs.py` | The same job on GitHub's runners, and the worlds each workflow run gets |
 | `e2e/test_e2e.py` | Checks of the generator, the judge and the job script; no ROS and no Docker needed: `python3 -m unittest discover -s e2e -p 'test_*.py'` |
 
@@ -167,7 +171,9 @@ Three things follow from that, each found by a run that failed:
   above half of real time on four CPUs.
 
 EasyNav's warehouse configuration treats everything lower than 0.3 m as
-ground.
+ground. The toolbox is 0.299 m tall. `pinned_collision.json` puts one on the
+route: the robot drives into it about 10 s after the start, and the run ends
+with `failed: collision`. It did so four times out of four.
 
 `pinned_red.json` is seed 2 of the local props, fixed: the goal is in a bay
 of the rack. The way in passes a rack upright at 0.78 m, EasyNav calls 0.8 m

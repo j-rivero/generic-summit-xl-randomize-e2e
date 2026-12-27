@@ -1,5 +1,6 @@
 """Host-side checks: no ROS, no Gazebo. Run: python3 -m unittest discover -s e2e -p 'test_*.py'"""
 import fcntl
+import json
 import math
 import os
 import re
@@ -17,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 from ci_runs import runs  # noqa: E402
 from run_scenario import EXIT, FILM, other_model, record, run_params, verdict  # noqa: E402
-from worldgen import PROPS, WorldgenError, film, generate, load_map  # noqa: E402
+from worldgen import OVERRIDES, PROPS, WorldgenError, film, generate, load_map  # noqa: E402
 
 RES, N = 0.05, 400  # a 20 m x 20 m map whose origin is (-10, -10)
 W = M = M_GREY = None
@@ -156,6 +157,15 @@ class Worldgen(unittest.TestCase):
     def test_unknown_prop_model_raises(self):
         with self.assertRaises(WorldgenError):
             generate(1, W, M, {"prop_models": ["No Such Model"]})
+
+    def test_the_scenario_files_hold_known_keys_and_models(self):
+        files = {f.name: json.loads(f.read_text()) for f in (Path(__file__).parent / "scenarios").glob("*.json")}
+        for name, ov in files.items():
+            with self.subTest(name):
+                self.assertLessEqual(set(ov), OVERRIDES)
+                for model in [p["model"] for p in ov.get("props", [])] + ov.get("prop_models", []):
+                    self.assertIn(model, PROPS)
+        self.assertIn("Toolbox", [p["model"] for p in files["pinned_collision.json"]["props"]])
 
     def test_film_adds_a_camera_and_two_marks_and_changes_nothing_else(self):
         sdf, sc = generate(7, W, M)

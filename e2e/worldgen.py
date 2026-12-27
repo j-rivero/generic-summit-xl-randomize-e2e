@@ -22,15 +22,15 @@ MAX_ATTEMPTS = 200
 # wall it cannot see from afar. In the generated world their collision is their visual mesh.
 BLOCK_COLLISIONS = ("aws_robomaker_warehouse_ShelfF_01",)
 FUEL = "https://fuel.gazebosim.org/1.0/jrivero/models/"
-# radius: half the footprint diagonal; z: lift so the model sits on the floor. Metres.
-# The first six are ESTIMATES: Fuel was down, so they have not been measured from the models yet.
+# radius: the farthest point of the collision mesh from the model's origin, seen from above; height: of
+# that mesh; z: lift so that it stands on the floor, whose top is at 0.034. Metres, from the meshes.
 PROPS = {
-    "Construction Cone": {"radius": 0.25, "height": 0.60, "z": 0.0},
-    "Construction Barrel": {"radius": 0.30, "height": 1.00, "z": 0.0},
-    "Toolbox": {"radius": 0.30, "height": 0.25, "z": 0.0},
-    "Backpack": {"radius": 0.25, "height": 0.45, "z": 0.0},
-    "Fire Extinguisher": {"radius": 0.15, "height": 0.50, "z": 0.0},
-    "aws_robomaker_warehouse_TrashCanC_01": {"radius": 0.35, "height": 0.80, "z": 0.0},
+    "Construction Cone": {"radius": 0.31, "height": 1.09, "z": 0.034},
+    "Construction Barrel": {"radius": 0.51, "height": 1.55, "z": 0.034},
+    "Toolbox": {"radius": 0.28, "height": 0.30, "z": 0.034},
+    "Backpack": {"radius": 0.23, "height": 0.52, "z": 0.034},
+    "Fire Extinguisher": {"radius": 0.14, "height": 0.43, "z": 0.041},
+    "aws_robomaker_warehouse_TrashCanC_01": {"radius": 0.87, "height": 1.28, "z": 0.0},
     # With a "uri": models the playground already installs, for when the Fuel props are not in the
     # image. Used only when "prop_models" names them. Sizes from their collision meshes.
     "aws_robomaker_warehouse_Bucket_01": {"radius": 0.77, "height": 1.40, "z": 0.0,

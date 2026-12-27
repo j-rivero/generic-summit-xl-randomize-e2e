@@ -37,9 +37,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # The props, downloaded now so that a run never depends on Fuel being up. A stage of its own: when
 # Fuel is down, `docker build --target base` still gives an image that runs scenarios without props.
 FROM base
+# The seventh model is one the Fire Extinguisher includes. gz fuel download ends with 0 even when it
+# downloads nothing, so the models are counted.
 RUN . /opt/ros/lyrical/setup.sh \
- && for m in "Construction Cone" "Construction Barrel" "Toolbox" "Backpack" "Fire Extinguisher" \
-             "aws_robomaker_warehouse_TrashCanC_01"; do \
-      gz fuel download -u "https://fuel.gazebosim.org/1.0/jrivero/models/$m" || exit 1; \
+ && mkdir -p /opt/fuel \
+ && for m in "jrivero/models/Construction Cone" "jrivero/models/Construction Barrel" "jrivero/models/Toolbox" \
+             "jrivero/models/Backpack" "jrivero/models/Fire Extinguisher" \
+             "jrivero/models/aws_robomaker_warehouse_TrashCanC_01" \
+             "OpenRobotics/models/Artifact Proximity Detector"; do \
+      gz fuel download -u "https://fuel.gazebosim.org/1.0/$m"; \
     done \
+ && [ "$(ls /opt/fuel/fuel.gazebosim.org/*/models/*/*/model.sdf | wc -l)" = 7 ] \
  && chmod -R a+rX /opt/fuel
