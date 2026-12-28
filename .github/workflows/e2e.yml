@@ -12,12 +12,18 @@ on:
 permissions:
   contents: read
 
+# One INSAION device records one run at a time: two workflow runs never overlap
+concurrency:
+  group: e2e-device
+  cancel-in-progress: false
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       runs: ${{ steps.runs.outputs.runs }}
+      parallel: ${{ steps.device.outputs.parallel }}
     steps:
       - uses: actions/checkout@v7
       - name: Checks that need no simulation
@@ -30,6 +36,11 @@ jobs:
           read -ra seeds <<< "$SEEDS"
           runs=$(python3 e2e/ci_runs.py "$GITHUB_RUN_ID" "${seeds[@]}")
           echo "runs=$runs" | tee -a "$GITHUB_OUTPUT"
+      - name: One world at a time when a device records them
+        id: device
+        env:
+          DEVICE_ID: ${{ secrets.INSAION_DEVICE_ID }}
+        run: echo "parallel=$([ -n "$DEVICE_ID" ] && echo 1 || echo 4)" | tee -a "$GITHUB_OUTPUT"
 
   e2e:
     needs: prepare
@@ -38,6 +49,7 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
+      max-parallel: ${{ fromJSON(needs.prepare.outputs.parallel) }}
       matrix:
         run: ${{ fromJSON(needs.prepare.outputs.runs) }}
     continue-on-error: ${{ matrix.run.red }}  # the world the robot fails in is shown, and does not fail the workflow
@@ -52,6 +64,17 @@ jobs:
         run: |
           read -ra build <<< "$BUILD"
           docker build "${build[@]}" -t summit-xl-e2e-sim:local .
+      - name: The device's credentials, when the repository has them
+        env:
+          DEVICE_ID: ${{ secrets.INSAION_DEVICE_ID }}
+          DEVICE_TOKEN: ${{ secrets.INSAION_DEVICE_TOKEN }}
+        run: |
+          [ -n "$DEVICE_ID$DEVICE_TOKEN" ] || exit 0  # none, as in a fork: the test runs and nothing is recorded
+          umask 077
+          mkdir "$RUNNER_TEMP/insaion"
+          printf %s "$DEVICE_ID" | tr -d '\r\n' > "$RUNNER_TEMP/insaion/device_id.txt"
+          printf %s "$DEVICE_TOKEN" | tr -d '\r\n' > "$RUNNER_TEMP/insaion/device_token.txt"
+          echo "INSAION_CREDS_DIR=$RUNNER_TEMP/insaion" >> "$GITHUB_ENV"
       - name: Run the test
         env:
           ARGS: ${{ matrix.run.args }}
