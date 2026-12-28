@@ -103,10 +103,12 @@ e2e, Run workflow). After the checks that need no simulation, it runs one job
 per world on GitHub's hosted runners:
 
 - Three seeds drawn from the number of the workflow run, with the warehouse's
-  own props, so that a job does not depend on Fuel. A re-run repeats them, and
-  a manual start can name its own seeds.
-- `pinned_red.json`, a world the robot fails in most of the time (see below).
-  A failure of this job does not fail the workflow.
+  own props, so that these jobs do not depend on Fuel. A re-run repeats them,
+  and a manual start can name its own seeds.
+- `pinned_collision.json`, the world where the robot hits a toolbox (see
+  below). A failure of this job does not fail the workflow. It is the one job
+  that builds the image with the Fuel props; when Fuel is down, it fails at
+  that step.
 
 Each job writes the run's summary on the page of the workflow run and keeps
 its `out/` folder as an artifact with the job's name. Every job builds the
@@ -142,7 +144,7 @@ topics tell what happened in a run:
 | `e2e/easynav.params.yaml` | EasyNav's warehouse configuration without the sensors this robot does not carry |
 | `e2e/scenarios/clear.json` | No props: the route alone |
 | `e2e/scenarios/local_props.json` | Props from the warehouse's own models, for an image built without Fuel |
-| `e2e/scenarios/pinned_red.json` | A fixed world the robot fails in (see below) |
+| `e2e/scenarios/pinned_red.json` | A fixed world the robot fails in most of the time (see below) |
 | `e2e/scenarios/pinned_collision.json` | A fixed world where the robot hits a prop (see below); it needs the Fuel props |
 | `.github/workflows/e2e.yml`, `e2e/ci_runs.py` | The same job on GitHub's runners, and the worlds each workflow run gets |
 | `e2e/test_e2e.py` | Checks of the generator, the judge and the job script; no ROS and no Docker needed: `python3 -m unittest discover -s e2e -p 'test_*.py'` |
@@ -187,7 +189,7 @@ Three things follow from that, each found by a run that failed:
 EasyNav's warehouse configuration treats everything lower than 0.3 m as
 ground. The toolbox is 0.299 m tall. `pinned_collision.json` puts one on the
 route: the robot drives into it about 10 s after the start, and the run ends
-with `failed: collision`. It did so four times out of four.
+with `failed: collision`. It did so five times out of five.
 
 `pinned_red.json` is a world from before random worlds kept 1 m of room: the
 goal is in a bay of the rack. The way in passes a rack upright at 0.78 m,

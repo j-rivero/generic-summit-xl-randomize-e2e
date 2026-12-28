@@ -433,6 +433,9 @@ class Ci(unittest.TestCase):
         self.assertEqual(a, runs("123"))  # a re-run of the workflow repeats its worlds
         self.assertNotEqual(a, runs(124))
         self.assertEqual([r["red"] for r in a], [False, False, False, True])
+        # Only the world the robot fails in needs the Fuel props, so only its job depends on Fuel being up
+        self.assertEqual([r["build"] for r in a], ["--target base"] * 3 + [""])
+        self.assertIn("pinned_collision.json", a[-1]["args"])
         self.assertEqual(len({r["name"] for r in a}), 4)  # the name is the job's and its artifact's
         for r in a:
             self.assertTrue((Path(__file__).parent.parent / r["args"].split("--scenario ")[1]).is_file(), r)

@@ -45,9 +45,13 @@ jobs:
       CPUSET: ''  # the runner is the limit
     steps:
       - uses: actions/checkout@v7
-      # Without the Fuel props for now: see the README.
+      # With the Fuel props only for the world that needs them: see the README.
       - name: Build the simulation image
-        run: docker build --target base -t summit-xl-e2e-sim:local .
+        env:
+          BUILD: ${{ matrix.run.build }}
+        run: |
+          read -ra build <<< "$BUILD"
+          docker build "${build[@]}" -t summit-xl-e2e-sim:local .
       - name: Run the test
         env:
           ARGS: ${{ matrix.run.args }}
