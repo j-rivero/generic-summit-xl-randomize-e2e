@@ -15,8 +15,8 @@
 # JOB_TMP                              where the job keeps its lock, the credentials and the containers'
 #                                      shared memory while it runs. Keep it in memory (default /dev/shm).
 #
-# Exit: 0 passed, 1 failed, 2 the harness had a problem (nothing was judged), 3 passed but the recording
-# was not uploaded, 4 the device token got into the log, 128 + the signal when the job was interrupted.
+# Exit: 0 passed, 1 failed, 2 the harness had a problem (nothing was judged), 4 the device token
+# got into the log, 128 + the signal when the job was interrupted. Only a run that passed is not uploaded.
 set -euo pipefail  # never -x: the credentials pass through this script
 
 usage() { sed -n '2,19p' "$0" >&2; exit 2; }
@@ -91,14 +91,19 @@ fi
   fail "One of the two device credentials is empty."
 
 job() {
-  local rc=0 upload="no agent"
+  local rc=0 passed="" upload="no agent"
   set +e        # every step of the clean-up runs, whatever the one before it did
   trap '' PIPE  # and a log pipe that has gone away does not end it either
 
   stop_all() {  # also on Ctrl-C and on errors: nothing may be left running, the next job needs the device
     trap - EXIT
     docker stop -t 10 e2e-sim >/dev/null 2>&1
-    if [ -n "$(docker ps -aq -f 'name=^insaion-agent$')" ]; then
+    if [ -n "$passed" ] && [ -n "$agent" ]; then
+      # The device uploads whenever a recording ends, so this one must not end: a kill leaves the agent no time to
+      docker kill insaion-agent >/dev/null
+      docker rm -f insaion-agent >/dev/null
+      upload="none: the test passed"
+    elif [ -n "$(docker ps -aq -f 'name=^insaion-agent$')" ]; then
       echo "Stopping the agent: it ends the recording and uploads it (up to 6 minutes)."
       docker stop -t 360 insaion-agent >/dev/null
       local lines agent_rc
@@ -144,6 +149,7 @@ job() {
     *) echo "The simulation container ended with code $rc: that is not a verdict."; rc=2 ;;
   esac
 
+  [ "$rc" != 0 ] || passed=1
   stop_all
   python3 - "$out" <<'EOF'
 import json, pathlib, sys
@@ -168,9 +174,8 @@ sim time  {r.get("sim_time_s")} s at {r.get("rtf")} of real time
 files     {out}""")
 EOF
   echo "upload    $upload"
-  if [ -n "$agent" ] && [ "$upload" != uploaded ]; then
+  if [ -n "$agent" ] && [ -z "$passed" ] && [ "$upload" != uploaded ]; then
     echo "The recording was not uploaded."
-    [ "$rc" != 0 ] || rc=3
   fi
   exit "$rc"
 }

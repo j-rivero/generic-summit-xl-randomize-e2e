@@ -56,7 +56,6 @@ A seed gives the same world only with the same image.
 | 0 | Passed |
 | 1 | Failed: `timeout` or `collision` |
 | 2 | The harness had a problem and nothing was judged: `not_ready`, `stack_died`, `wall_timeout`, `worldgen`, a wrong argument, another job running, a container of an earlier job still there, credentials that could not be read, an agent that did not start, a simulation container that ended in any other way |
-| 3 | Passed, but the recording was not uploaded |
 | 4 | The device token was found in the job log, which is then deleted |
 | 130 | Interrupted with Ctrl-C |
 
@@ -184,9 +183,12 @@ and records nothing. A token that the agent replaces during a job on GitHub
 is lost with the runner: the next job is then refused, and the device has to
 be registered again.
 
-The job stops the agent after the test, pass or fail, and the agent uploads the
-recording then. Runs are found in INSAION by time: the summary prints the start
-and the end in UTC and the agent's upload lines.
+Only a run that did not pass is uploaded. The device uploads whenever a
+recording ends, so the job decides: after a failure, a harness problem or an
+interruption it stops the agent, which ends the recording and uploads it; after
+a pass it kills the agent, and the recording is dropped with the container.
+INSAION may still list a dropped recording, with nothing in the cloud. Runs are
+found in INSAION by time: the summary prints the start and the end in UTC.
 
 | Topic | What it shows |
 | --- | --- |

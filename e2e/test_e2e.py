@@ -338,7 +338,7 @@ case $1 in
         set +f
         sh -c "$script" "${rest[@]}" ;;
     esac ;;
-  stop) n=${*: -1}; if [ "$n" = e2e-sim ]; then rm -f "$FAKE/c/$n"; elif [ -e "$FAKE/c/$n" ]; then echo exited > "$FAKE/c/$n"; fi ;;
+  stop|kill) n=${*: -1}; if [ "$n" = e2e-sim ]; then rm -f "$FAKE/c/$n"; elif [ -e "$FAKE/c/$n" ]; then echo exited > "$FAKE/c/$n"; fi ;;
   logs) cat "$FAKE/agent_logs" 2>/dev/null ;;
   inspect) cat "$FAKE/agent_rc" 2>/dev/null || echo 0 ;;
   rm) rm -f "$FAKE/c/${*: -1}" ;;
@@ -406,7 +406,7 @@ class Job(unittest.TestCase):
         rc, out = self.job("--seed", "1", **self.folder())
         self.assertEqual(rc, 0, out)
         self.assertIn("--name insaion-agent", self.calls())
-        self.assertIn("upload    uploaded", out)
+        self.assertIn("upload    none: the test passed", out)
         self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
         self.assertEqual((self.tmp / "device/device_token.txt").read_text(), self.canary)
         self.assertNotIn("changed", out)
@@ -423,10 +423,28 @@ class Job(unittest.TestCase):
         self.assertNotIn(new, out)
         self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
 
-    def test_with_credentials_the_agent_records_and_nothing_is_left(self):
-        (self.fake / "agent_logs").write_text(UPLOADED)
+    def test_a_passed_run_is_not_uploaded(self):
         rc, out = self.job("--seed", "1", **self.agent)
         self.assertEqual(rc, 0, out)
+        self.assertIn("kill insaion-agent", self.calls())  # a stop would end the recording, and that uploads it
+        self.assertNotIn("stop -t 360 insaion-agent", self.calls())
+        self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
+
+    def test_a_run_without_a_verdict_is_uploaded(self):
+        (self.fake / "agent_logs").write_text(UPLOADED)
+        (self.fake / "sim_rc").write_text("2\n")
+        rc, out = self.job("--seed", "1", **self.agent)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("stop -t 360 insaion-agent", self.calls())
+        self.assertNotIn("kill insaion-agent", self.calls())
+
+    def test_a_failed_run_is_uploaded_and_nothing_is_left(self):
+        (self.fake / "agent_logs").write_text(UPLOADED)
+        (self.fake / "sim_rc").write_text("1\n")
+        rc, out = self.job("--seed", "1", **self.agent)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("kill insaion-agent", self.calls())
+        self.assertIn("upload    uploaded", out)
         self.assertIn("stop -t 360 insaion-agent", self.calls())
         self.assertIn(UPLOADED.strip(), out)
         self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
@@ -455,6 +473,7 @@ class Job(unittest.TestCase):
 
     def test_the_token_in_the_log_is_exit_4(self):
         (self.fake / "agent_logs").write_text(f"[ExitUpload] Recording uploaded with {self.canary}\n")
+        (self.fake / "sim_rc").write_text("1\n")
         rc, out = self.job("--seed", "1", **self.agent)
         self.assertEqual(rc, 4, out)
         self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
@@ -472,18 +491,17 @@ class Job(unittest.TestCase):
                 self.assertNotIn("--name e2e-sim", self.calls())  # no test that nothing records
                 self.assertEqual(self.left(), ([], ["e2e-job.lock"]))
 
-    def test_passed_but_not_uploaded_is_exit_3(self):
+    def test_a_failed_run_that_is_not_uploaded_says_so(self):
+        (self.fake / "sim_rc").write_text("1\n")
         rc, out = self.job("--seed", "1", **self.agent)  # agent exit 0 and no upload line: the switch is off
-        self.assertEqual(rc, 3, out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("was not uploaded", out)
         (self.fake / "agent_logs").write_text("The recording is not uploaded: quota_exceeded\n")
         (self.fake / "agent_rc").write_text("75\n")
         rc, out = self.job("--seed", "1", **self.agent)
-        self.assertEqual(rc, 3, out)
-        self.assertIn("quota_exceeded", out)
-        (self.fake / "sim_rc").write_text("1\n")  # a failed test keeps its own code, and still says so
-        rc, out = self.job("--seed", "1", **self.agent)
         self.assertEqual(rc, 1, out)
-        self.assertIn("not uploaded", out)
+        self.assertIn("quota_exceeded", out)
+        self.assertIn("was not uploaded", out)
 
     def test_harness_problems_exit_2_not_1(self):
         first = next(iter(self.agent))
