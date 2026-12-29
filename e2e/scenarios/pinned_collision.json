@@ -25,5 +25,6 @@
       "yaw": 0.278
     }
   ],
-  "lidar_noise": 0.0182
+  "lidar_noise": 0.0182,
+  "planner_voxel_m": 0.3
 }

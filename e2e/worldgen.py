@@ -295,7 +295,7 @@ def film(sdf, sc):
 
 # What an overrides file may hold: the first row is read; the second is what the scenario.json of a
 # run holds besides, so that a run can be replayed from that file.
-OVERRIDES = {"start", "goal", "props", "prop_models", "n_props", "route_props", "lidar_noise",
+OVERRIDES = {"start", "goal", "props", "prop_models", "n_props", "route_props", "lidar_noise", "planner_voxel_m",
              "seed", "path_length_m", "time_limit_s", "goal_tolerance_m"}
 
 
@@ -313,11 +313,14 @@ def generate(seed, base_world, map_yaml, overrides=None):
     for model in [p["model"] for p in ov.get("props", [])] + list(ov.get("prop_models", [])):
         if model not in PROPS:
             raise WorldgenError(f"unknown prop model: {model}")
+    voxel = ov.get("planner_voxel_m", 0.1)  # not of the world: run_scenario.py gives it to EasyNav
+    if type(voxel) not in (int, float) or voxel <= 0:
+        raise WorldgenError(f"planner_voxel_m is a size above 0 in metres, not {voxel}")
     rng = random.Random(seed)
     for _ in range(MAX_ATTEMPTS if sampled else 1):
         sc = _attempt(rng, Path(map_yaml), ov, sampled)
         if sc:
-            return _world(base_world, sc["props"]), {"seed": seed, **sc}
+            return _world(base_world, sc["props"]), {"seed": seed, **sc, **{k: ov[k] for k in ("planner_voxel_m",) if k in ov}}
     raise WorldgenError(f"no valid world for seed {seed} with these overrides: no path from start to goal")
 
 

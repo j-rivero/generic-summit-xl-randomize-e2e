@@ -220,7 +220,7 @@ found in INSAION by time: the summary prints the start and the end in UTC.
 | `e2e/test_e2e.py` | Checks of the generator, the judge and the job script; no ROS and no Docker needed: `python3 -m unittest discover -s e2e -p 'test_*.py'` |
 
 A scenario file fixes any of `start`, `goal`, `props`, `n_props`,
-`prop_models`, `route_props` and `lidar_noise`; the seed decides the rest.
+`prop_models`, `route_props`, `lidar_noise` and `planner_voxel_m`; the seed decides the rest.
 A key it does not know is an error.
 
 A world the seed has a part in keeps room. Its start, its goal and the way
@@ -256,10 +256,16 @@ Three things follow from that, each found by a run that failed:
 - The lidar has 180 samples per ring instead of 360, to keep the simulation
   above half of real time on four CPUs.
 
-EasyNav's warehouse configuration treats everything lower than 0.3 m as
-ground. The toolbox is 0.299 m tall. `pinned_collision.json` puts one on the
-route: the robot drives into it about 10 s after the start, and the run ends
-with `failed: collision`. It did so five times out of five.
+EasyNav's planner keeps one lidar point per voxel before it looks at heights.
+With its default voxel, 0.3 m, the point kept of a low object is often one near
+the floor, and the planner sees no obstacle. The tests use 0.1 m
+(`downsample_resolution` in `e2e/easynav.params.yaml`). `pinned_collision.json`
+asks for the default back with `planner_voxel_m`, and puts a toolbox 0.299 m
+tall on the route: the path goes through it, the robot drives into it about
+10 s after the start, and the run ends with `failed: collision`. Nothing brakes
+the robot either, because its reflexes ignore everything lower than 0.3 m
+(`z_min_filter`). Lowering that to 0.1 m alone made it brake and still hit the
+toolbox; with the 0.1 m voxel it goes round.
 
 `pinned_red.json` is a world from before random worlds kept 1 m of room: the
 goal is in a bay of the rack. The way in passes a rack upright at 0.78 m,

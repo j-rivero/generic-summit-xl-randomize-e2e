@@ -152,6 +152,15 @@ class Worldgen(unittest.TestCase):
         sdf, sc = generate(5, W, M)
         self.assertEqual(generate(99, W, M, sc), (sdf, {**sc, "seed": 99, "route_props": 0}))
 
+    def test_the_planner_voxel_is_kept_for_a_replay(self):
+        self.assertNotIn("planner_voxel_m", generate(5, W, M)[1])
+        sc = generate(5, W, M, {"planner_voxel_m": 0.3})[1]
+        self.assertEqual(sc["planner_voxel_m"], 0.3)
+        self.assertEqual(generate(5, W, M, sc)[1]["planner_voxel_m"], 0.3)
+        for bad in (0, -1, "0.3", None, True):
+            with self.subTest(bad), self.assertRaises(WorldgenError):
+                generate(5, W, M, {"planner_voxel_m": bad})
+
     def test_too_many_props_raise_instead_of_looping(self):
         with mock.patch.object(worldgen, "MAX_ATTEMPTS", 3), self.assertRaises(WorldgenError):  # 200 take 15 s
             generate(1, W, M, {"n_props": 150})
@@ -248,11 +257,22 @@ class Judge(unittest.TestCase):
 
     def test_run_params(self):
         base = {"localizer_node": {"ros__parameters": {"amcl": {"initial_pose": {
-            "x": 0.0, "y": 0.0, "yaw": 0.0, "std_dev_xy": 0.05}}}}}
-        out = run_params(base, {"x": 1.5, "y": -2.0, "yaw": 0.7})
-        self.assertEqual(out["localizer_node"]["ros__parameters"]["amcl"]["initial_pose"],
-                         {"x": 1.5, "y": -2.0, "yaw": 0.7, "std_dev_xy": 0.05})
+            "x": 0.0, "y": 0.0, "yaw": 0.0, "std_dev_xy": 0.05}}}},
+            "maps_manager_node": {"ros__parameters": {"navmap": {"obstacles": {"downsample_resolution": 0.1}}}}}
+        voxel = lambda p: p["maps_manager_node"]["ros__parameters"]["navmap"]["obstacles"]["downsample_resolution"]  # noqa: E731
+        start = {"x": 1.5, "y": -2.0, "yaw": 0.7}
+        out = run_params(base, {"start": start})
+        self.assertEqual(out["localizer_node"]["ros__parameters"]["amcl"]["initial_pose"], {**start, "std_dev_xy": 0.05})
+        self.assertEqual(voxel(out), 0.1)
+        self.assertEqual(voxel(run_params(base, {"start": start, "planner_voxel_m": 0.3})), 0.3)
+        self.assertEqual(voxel(base), 0.1)
         self.assertEqual(base["localizer_node"]["ros__parameters"]["amcl"]["initial_pose"]["x"], 0.0)
+
+    def test_only_the_toolbox_world_keeps_the_planner_that_misses_it(self):
+        here = Path(__file__).parent
+        self.assertRegex((here / "easynav.params.yaml").read_text(), r"\n        downsample_resolution: 0\.1 ")
+        asks = {f.name: json.loads(f.read_text()).get("planner_voxel_m") for f in (here / "scenarios").glob("*.json")}
+        self.assertEqual({n: v for n, v in asks.items() if v is not None}, {"pinned_collision.json": 0.3})
 
 
 class Film(unittest.TestCase):

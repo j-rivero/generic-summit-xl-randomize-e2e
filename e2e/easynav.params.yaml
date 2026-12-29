@@ -3,7 +3,8 @@
 # From easynav_playground_summit (params/warehouse.amcl.params.yaml, Apache-2.0, Intelligent Robotics
 # Lab), unchanged except: the depth camera and the GPS are not inputs (this robot has neither, and
 # EasyNav stops when a configured sensor has no publisher), and the plugins it does not load are
-# removed. run_scenario.py writes a copy per run with the localizer's initial pose.
+# removed; and the planner's obstacle filter has a downsample_resolution. run_scenario.py writes a copy
+# per run with the localizer's initial pose.
 
 controller_node:
   ros__parameters:
@@ -102,6 +103,9 @@ maps_manager_node:
           p_hit: 0.55               # 3 hits in a row to mark a cell: a short tilt does not stain
           decay_time: 10.0          # what is not seen again fades back in 10 s
         max_range: 3.0              # only nearby points (robot frame): the static map covers the rest
+        # One point is kept per voxel, before heights are looked at. With the default 0.3 the point
+        # kept of a low object is often one near the floor: the planner went through a 0.3 m toolbox.
+        downsample_resolution: 0.1  # planner_voxel_m in a scenario file replaces it
         max_height: 1.2             # robot height 1.0 m plus a margin (robot frame)
       # Without it the planner only sees the obstacles themselves and plans right next to them.
       # Cells within robot_geometry.inscribed_radius are blocked; up to inflation_radius

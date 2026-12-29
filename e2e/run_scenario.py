@@ -34,11 +34,14 @@ def other_model(collision1, collision2, robot="summit_xl"):
     return others[0]
 
 
-def run_params(base, start):
+def run_params(base, sc):
     """EasyNav's parameters for this run: the localizer starts where the robot is spawned."""
+    start = sc["start"]
     out = copy.deepcopy(base)
     out["localizer_node"]["ros__parameters"]["amcl"]["initial_pose"].update(
         x=start["x"], y=start["y"], yaw=start["yaw"])
+    if "planner_voxel_m" in sc:
+        out["maps_manager_node"]["ros__parameters"]["navmap"]["obstacles"]["downsample_resolution"] = sc["planner_voxel_m"]
     return out
 
 
@@ -189,7 +192,7 @@ def main(argv=None):
         sdf = film(sdf, sc)
     (out / "world.sdf").write_text(sdf)
     (out / "scenario.json").write_text(json.dumps(sc, indent=2) + "\n")
-    params = run_params(yaml.safe_load((here / "easynav.params.yaml").read_text()), sc["start"])
+    params = run_params(yaml.safe_load((here / "easynav.params.yaml").read_text()), sc)
     (out / "easynav.params.yaml").write_text(yaml.safe_dump(params))
 
     with open(out / "launch.log", "w") as log:
