@@ -81,7 +81,7 @@ class Worldgen(unittest.TestCase):
                 self.assertGreaterEqual(math.dist(xy(p), xy(sc["goal"])), 1.5)
                 self.assertIn(p["model"], PROPS)
             root = ET.fromstring(sdf)
-            self.assertEqual(len(root.findall("world/include")), len(sc["props"]))
+            self.assertEqual(len(root.findall("world/include") + root.findall("world/model")), len(sc["props"]))
             self.assertEqual(root.findtext("world/physics/dart/collision_detector"), "bullet")
             plugins = [p.get("filename") for p in root.iter("plugin")]
             self.assertIn("gz-sim-cpu-lidar-system", plugins)
@@ -125,6 +125,47 @@ class Worldgen(unittest.TestCase):
         uris = [i.findtext("uri") for i in ET.fromstring(sdf).iter("include")]
         self.assertEqual(len(uris), 3)
         self.assertTrue(all(u.startswith("model://") for u in uris), uris)
+
+    def test_shapes_have_a_size_of_their_own(self):
+        seen = {"Box": set(), "Cylinder": set()}
+        for seed in range(10):
+            sdf, sc = generate(seed, W, M, {"prop_models": ["Box", "Cylinder"], "n_props": 4})
+            models = {m.get("name"): m for m in ET.fromstring(sdf).iter("model")}
+            for p in sc["props"]:
+                seen[p["model"]].add(tuple(p["size"]))
+                for v, (lo, hi) in zip(p["size"], PROPS[p["model"]]["sizes"], strict=True):
+                    self.assertTrue(lo <= v <= hi, p)
+                m = models[p["name"]]
+                self.assertEqual(m.findtext("static"), "true")
+                x, y, z, _, _, yaw = map(float, m.findtext("pose").split())
+                self.assertEqual((x, y, yaw), (p["x"], p["y"], p["yaw"]))
+                self.assertAlmostEqual(z - p["size"][-1] / 2, 0.034, places=3)  # it stands on the floor
+                for kind in ("collision", "visual"):  # the lidar and the camera meet the same shape
+                    g = m.find(f"link/{kind}/geometry")
+                    if p["model"] == "Box":
+                        self.assertEqual([float(v) for v in g.findtext("box/size").split()], p["size"])
+                    else:
+                        self.assertEqual([float(g.findtext(f"cylinder/{k}")) for k in ("radius", "length")], p["size"])
+        self.assertTrue(all(len(s) > 5 for s in seen.values()), seen)
+
+    def test_extent_is_the_farthest_point_from_the_origin(self):
+        self.assertAlmostEqual(worldgen.extent({"model": "Box", "size": [0.6, 0.8, 1.0]}), 0.5)
+        self.assertAlmostEqual(worldgen.extent({"model": "Cylinder", "size": [0.2, 1.0]}), 0.2)
+        self.assertAlmostEqual(worldgen.extent({"model": "Toolbox"}), PROPS["Toolbox"]["radius"])
+
+    def test_the_image_holds_every_fuel_prop(self):
+        dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text()
+        for name, kind in PROPS.items():
+            if "uri" not in kind and "sizes" not in kind:
+                with self.subTest(name):
+                    self.assertIn(f'"{kind.get("owner", "jrivero")}/models/{name}"', dockerfile)
+
+    def test_a_given_shape_needs_a_valid_size(self):
+        at = {"name": "prop_0", "x": 0, "y": 8, "yaw": 0}
+        for bad in ({"model": "Box"}, {"model": "Box", "size": [1, 1]}, {"model": "Box", "size": [1, 0, 1]},
+                    {"model": "Cylinder", "size": "big"}, {"model": "Toolbox", "size": [1, 1, 1]}):
+            with self.subTest(bad), self.assertRaises(WorldgenError):
+                generate(1, W, M, {"props": [{**at, **bad}]})
 
     def test_block_collisions_become_the_visual_mesh(self):
         # The big rack's collision is a solid block; the map shows open floor under it
@@ -178,7 +219,7 @@ class Worldgen(unittest.TestCase):
             for end in (sc["start"], sc["goal"]):
                 self.assertGreaterEqual(min(math.dist(xy(end), w) for w in walls), 1.0, (seed, end))
                 for p in sc["props"]:
-                    self.assertGreaterEqual(math.dist(xy(end), xy(p)) - PROPS[p["model"]]["radius"], 1.0, (seed, p))
+                    self.assertGreaterEqual(math.dist(xy(end), xy(p)) - worldgen.extent(p), 1.0, (seed, p))
 
     def test_no_sampled_prop_stands_by_the_way(self):
         g, _, roomy = worldgen._floor(M, worldgen.ROOM)
@@ -189,7 +230,7 @@ class Worldgen(unittest.TestCase):
             self.assertEqual(sc["route_props"], 0)  # a prop on the way is for a scenario file to ask for
             way = worldgen._path(g, roomy, [], sc["start"], sc["goal"], worldgen.ROOM)[0]
             for p in sc["props"]:
-                near = min(math.dist(worldgen._centre(g, c), xy(p)) for c in way) - PROPS[p["model"]]["radius"]
+                near = min(math.dist(worldgen._centre(g, c), xy(p)) for c in way) - worldgen.extent(p)
                 self.assertGreater(near, 1.0, (seed, p))
         self.assertEqual((min(counts), max(counts)), (4, 10))  # and there are as many of them as before
 

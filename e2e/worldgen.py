@@ -22,7 +22,7 @@ MAX_ATTEMPTS = 200
 # floor between the uprights. The CPU lidar sees collisions only, so the robot would be sent into a
 # wall it cannot see from afar. In the generated world their collision is their visual mesh.
 BLOCK_COLLISIONS = ("aws_robomaker_warehouse_ShelfF_01",)
-FUEL = "https://fuel.gazebosim.org/1.0/jrivero/models/"
+FUEL = "https://fuel.gazebosim.org/1.0/{}/models/{}"
 # radius: the farthest point of the collision mesh from the model's origin, seen from above; height: of
 # that mesh; z: lift so that it stands on the floor, whose top is at 0.034. Metres, from the meshes.
 PROPS = {
@@ -32,13 +32,28 @@ PROPS = {
     "Backpack": {"radius": 0.23, "height": 0.52, "z": 0.034},
     "Fire Extinguisher": {"radius": 0.14, "height": 0.43, "z": 0.041},
     "aws_robomaker_warehouse_TrashCanC_01": {"radius": 0.87, "height": 1.28, "z": 0.0},
+    # Models of another owner on Fuel. The box and the pallet have their origin in their middle.
+    "Cardboard box": {"radius": 0.33, "height": 0.30, "z": 0.184, "owner": "OpenRobotics"},
+    "Euro pallet": {"radius": 0.72, "height": 0.144, "z": 0.106, "owner": "OpenRobotics"},
+    "OfficeChairGrey": {"radius": 0.57, "height": 1.17, "z": 0.034, "owner": "OpenRobotics"},
+    "AdjTable": {"radius": 0.90, "height": 0.81, "z": 0.034, "owner": "OpenRobotics"},
+    "MaleVisitorOnPhone": {"radius": 0.46, "height": 1.75, "z": 0.034, "owner": "OpenRobotics"},
     # With a "uri": models the playground already installs, for when the Fuel props are not in the
     # image. Used only when "prop_models" names them. Sizes from their collision meshes.
     "aws_robomaker_warehouse_Bucket_01": {"radius": 0.77, "height": 1.40, "z": 0.0,
                                           "uri": "model://aws_robomaker_warehouse_Bucket_01"},
     "aws_robomaker_warehouse_PalletJackB_01": {"radius": 0.70, "height": 0.97, "z": 0.0,
                                                "uri": "model://aws_robomaker_warehouse_PalletJackB_01"},
+    "aws_robomaker_warehouse_ClutteringA_01": {"radius": 1.40, "height": 1.12, "z": 0.0,
+                                               "uri": "model://aws_robomaker_warehouse_ClutteringA_01"},
+    "aws_robomaker_warehouse_ClutteringC_01": {"radius": 1.36, "height": 1.79, "z": 0.0,
+                                               "uri": "model://aws_robomaker_warehouse_ClutteringC_01"},
+    # Made here, no model needed: every one gets a size of its own, between these limits. A box is length,
+    # width, height; a cylinder is radius, height. The lowest is 0.15: less is under EasyNav's floor cut.
+    "Box": {"sizes": ((0.3, 1.2), (0.3, 0.8), (0.15, 1.5))},
+    "Cylinder": {"sizes": ((0.08, 0.35), (0.3, 1.5))},
 }
+FLOOR_TOP = 0.034
 STEPS = [(dr, dc, math.hypot(dr, dc)) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc]
 
 
@@ -120,6 +135,13 @@ def _floor(map_yaml: Path, room: float):
     return g, sorted(reach), reach
 
 
+def extent(p):
+    """How far a prop goes from its origin, seen from above."""
+    if p["model"] == "Box":
+        return math.hypot(*p["size"][:2]) / 2
+    return p["size"][0] if p["model"] == "Cylinder" else PROPS[p["model"]]["radius"]
+
+
 def _cell(g, x, y):
     return (int((y - g.origin[1]) // CELL), int((x - g.origin[0]) // CELL))
 
@@ -130,7 +152,7 @@ def _centre(g, cell):
 
 def _path(g, reach, props, start, goal, room):
     """Cells of the shortest path and its length in metres, or None. Props block a disc of radius + room."""
-    discs = [(p["x"], p["y"], PROPS[p["model"]]["radius"] + room) for p in props]
+    discs = [(p["x"], p["y"], extent(p) + room) for p in props]
 
     def blocked(cell):
         x, y = _centre(g, cell)
@@ -179,9 +201,14 @@ def _attempt(rng, map_yaml, ov, sampled):
     lidar_noise = ov["lidar_noise"] if "lidar_noise" in ov else round(rng.uniform(0.0, 0.03), 4)
     way = [_centre(g, c) for c in _path(g, reach, [], start, goal, room)[0]]  # what the robot drives with no prop in it
 
+    def prop(name):
+        model = rng.choice(models)
+        size = [round(rng.uniform(lo, hi), 2) for lo, hi in PROPS[model].get("sizes", ())]
+        return {"name": name, "model": model, **({"size": size} if size else {})}
+
     def aside(p):
         # EasyNav steers round a prop, which no map shows, at 0.7 m and then stops itself at 0.8: none stands by the way
-        return all(math.dist(c, (p["x"], p["y"])) > PROPS[p["model"]]["radius"] + room for c in way)
+        return all(math.dist(c, (p["x"], p["y"])) > extent(p) + room for c in way)
 
     if "props" in ov:
         props, route_props = ov["props"], 0
@@ -191,15 +218,14 @@ def _attempt(rng, map_yaml, ov, sampled):
         props = []
 
         def fits(p):
-            r = PROPS[p["model"]]["radius"]
             return (min(math.dist((p["x"], p["y"]), (e["x"], e["y"])) for e in (start, goal)) >= 1.5
-                    and all(math.dist((p["x"], p["y"]), (q["x"], q["y"])) >= r + PROPS[q["model"]]["radius"] + 0.3
+                    and all(math.dist((p["x"], p["y"]), (q["x"], q["y"])) >= extent(p) + extent(q) + 0.3
                             for q in props))
 
         for _ in range(ov["n_props"] if "n_props" in ov else rng.randint(4, 10)):
-            model = rng.choice(models)
+            new = prop(f"prop_{len(props)}")
             for _ in range(30):  # places tried for one prop
-                p = {"name": f"prop_{len(props)}", "model": model, **pose(rng.choice(spots))}
+                p = {**new, **pose(rng.choice(spots))}
                 if fits(p) and aside(p):
                     break
             else:
@@ -215,7 +241,7 @@ def _attempt(rng, map_yaml, ov, sampled):
                 run += math.dist(a, b) * CELL
                 if run >= target:
                     break
-            p = {"name": f"prop_{len(props)}", "model": rng.choice(models), **pose(b)}
+            p = {**prop(f"prop_{len(props)}"), **pose(b)}
             if not fits(p):
                 return None
             props.append(p)
@@ -225,6 +251,26 @@ def _attempt(rng, map_yaml, ov, sampled):
     length = round(_path(g, _floor(map_yaml, ROBOT_RADIUS)[2], props, start, goal, ROBOT_RADIUS)[1], 2)
     return {"start": start, "goal": goal, "props": props, "lidar_noise": lidar_noise, "route_props": route_props,
             "path_length_m": length, "time_limit_s": 60 + 8 * length, "goal_tolerance_m": 0.5}
+
+
+def _shape(p):
+    model = ET.Element("model", name=p["name"])
+    ET.SubElement(model, "static").text = "true"
+    ET.SubElement(model, "pose").text = f'{p["x"]} {p["y"]} {round(FLOOR_TOP + p["size"][-1] / 2, 4)} 0 0 {p["yaw"]}'
+    link = ET.SubElement(model, "link", name="link")
+    for kind in ("collision", "visual"):
+        part = ET.SubElement(link, kind, name=kind)
+        shape = ET.SubElement(ET.SubElement(part, "geometry"), p["model"].lower())
+        if p["model"] == "Box":
+            ET.SubElement(shape, "size").text = " ".join(map(str, p["size"]))
+        else:
+            for tag, v in zip(("radius", "length"), p["size"]):
+                ET.SubElement(shape, tag).text = str(v)
+    rgb = "0.55 0.38 0.2" if p["model"] == "Box" else "0.9 0.55 0.05"  # cardboard, and the yellow of a post
+    material = ET.SubElement(part, "material")
+    for tag in ("ambient", "diffuse"):
+        ET.SubElement(material, tag).text = f"{rgb} 1"
+    return model
 
 
 def _world(base_world, props):
@@ -253,10 +299,14 @@ def _world(base_world, props):
                 mesh = ET.SubElement(ET.SubElement(ET.SubElement(link, kind, name=kind), "geometry"), "mesh")
                 ET.SubElement(mesh, "uri").text = f"model://{name}/meshes/{name}_visual.DAE"
     for p in props:
+        if "size" in p:
+            world.append(_shape(p))
+            continue
+        kind = PROPS[p["model"]]
         inc = ET.SubElement(world, "include")
         ET.SubElement(inc, "name").text = p["name"]
-        ET.SubElement(inc, "uri").text = PROPS[p["model"]].get("uri", FUEL + p["model"])
-        ET.SubElement(inc, "pose").text = f'{p["x"]} {p["y"]} {PROPS[p["model"]]["z"]} 0 0 {p["yaw"]}'
+        ET.SubElement(inc, "uri").text = kind.get("uri", FUEL.format(kind.get("owner", "jrivero"), p["model"]))
+        ET.SubElement(inc, "pose").text = f'{p["x"]} {p["y"]} {kind["z"]} 0 0 {p["yaw"]}'
         ET.SubElement(inc, "static").text = "true"
     ET.indent(root)
     return ET.tostring(root, encoding="unicode")
@@ -316,6 +366,11 @@ def generate(seed, base_world, map_yaml, overrides=None):
     voxel = ov.get("planner_voxel_m", 0.1)  # not of the world: run_scenario.py gives it to EasyNav
     if type(voxel) not in (int, float) or voxel <= 0:
         raise WorldgenError(f"planner_voxel_m is a size above 0 in metres, not {voxel}")
+    for p in ov.get("props", []):
+        size, limits = p.get("size", []), PROPS[p["model"]].get("sizes", ())
+        if not isinstance(size, list) or len(size) != len(limits) or not all(
+                isinstance(v, (int, float)) and v > 0 for v in size):
+            raise WorldgenError(f'{p["name"]}: a {p["model"]} takes {len(limits)} sizes above 0, not {size}')
     rng = random.Random(seed)
     for _ in range(MAX_ATTEMPTS if sampled else 1):
         sc = _attempt(rng, Path(map_yaml), ov, sampled)

@@ -24,8 +24,9 @@ docker build --target base -t summit-xl-e2e-sim:local .
 ```
 
 That image holds the released packages only, and the props are models the
-warehouse already installs. The full image adds a layer with PBR props from
-Gazebo Fuel, and then a seed needs no scenario file:
+warehouse already installs, with boxes and cylinders of random size. The full
+image adds a layer with props from Gazebo Fuel, and then a seed needs no
+scenario file:
 
 ```bash
 docker build -t summit-xl-e2e-sim:local .
@@ -33,9 +34,15 @@ docker build -t summit-xl-e2e-sim:local .
 ./run_job.sh --scenario e2e/scenarios/pinned_collision.json       # a world where the robot hits a toolbox
 ```
 
-The six props are a cone, a barrel, a toolbox, a backpack, a fire extinguisher
-and a trash can. Their sizes in `e2e/worldgen.py` are measured from their
-collision meshes. The build needs Gazebo Fuel to answer; a run does not, and
+The props of `e2e/worldgen.py`, with sizes measured from their collision shapes:
+
+| Where from | Props |
+| --- | --- |
+| Gazebo Fuel, full image only | Cone, barrel, toolbox, backpack, fire extinguisher, trash can, cardboard box, euro pallet (0.14 m tall), office chair, table, standing person |
+| Made by the generator | `Box`, 0.3 to 1.2 m long, 0.3 to 0.8 m wide, 0.15 to 1.5 m tall; `Cylinder`, 0.08 to 0.35 m in radius, 0.3 to 1.5 m tall. Each one gets a size of its own, which `scenario.json` keeps |
+| The warehouse, with `local_props.json` only | Bucket, pallet jack, two loaded pallets |
+
+The build needs Gazebo Fuel to answer; a run does not, and
 works with no network.
 
 `run_job.sh` prints a summary and leaves the run in `out/<time>-<name>/`:
@@ -69,7 +76,7 @@ simulation runs at 0.62 to 0.65 of real time (the summary prints the average
 of the whole run, start included: 0.47 to 0.59). A passing run takes 14 to
 31 s of simulation (35 to 60 s of wall-clock time) for 6 to 13 m; a run that
 times out takes its whole limit (60 s plus 8 s per metre of route), 3 to
-6 minutes. The image is 5.9 GB; the Fuel props are 12 MB of it.
+6 minutes. The image is 5.9 GB; the Fuel props are 20 MB of it.
 
 ## Film a run
 
@@ -105,8 +112,8 @@ another passed both ways.
 e2e, Run workflow). After the checks that need no simulation, it runs one job
 per world on GitHub's hosted runners:
 
-- Three seeds drawn from the number of the workflow run, with the warehouse's
-  own props, so that these jobs do not depend on Fuel. A re-run repeats them,
+- Three seeds drawn from the number of the workflow run, with the props of
+  `local_props.json`, so that these jobs do not depend on Fuel. A re-run repeats them,
   and a manual start can name its own seeds.
 - `pinned_collision.json`, the world where the robot hits a toolbox (see
   below). A failure of this job does not fail the workflow. It is the one job
@@ -214,6 +221,7 @@ found in INSAION by time: the summary prints the start and the end in UTC.
 | `e2e/easynav.params.yaml` | EasyNav's warehouse configuration without the sensors this robot does not carry |
 | `e2e/scenarios/clear.json` | No props: the route alone |
 | `e2e/scenarios/local_props.json` | Props from the warehouse's own models, for an image built without Fuel |
+| `e2e/scenarios/on_route.json` | A random world with one prop on the way: the robot has to go round it |
 | `e2e/scenarios/pinned_red.json` | A fixed world the robot fails in most of the time (see below) |
 | `e2e/scenarios/pinned_collision.json` | A fixed world where the robot hits a prop (see below); it needs the Fuel props |
 | `.github/workflows/e2e.yml`, `e2e/ci_runs.py` | The same job on GitHub's runners, and the worlds each workflow run gets |
